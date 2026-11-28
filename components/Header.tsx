@@ -26,7 +26,7 @@ import {
     type S3ASessionState
 } from '../services/s3aWasmService';
 
-export type NavTab = 'search' | 'results' | 'detail' | 'queue' | 'export' | 'connections' | 'assistant' | 'marketplace';
+export type NavTab = 'search' | 'results' | 'detail' | 'queue' | 'drive' | 'export' | 'connections' | 'assistant' | 'marketplace';
 
 interface HeaderProps {
     onOpenAbout: () => void;
@@ -199,6 +199,18 @@ export const Header: React.FC<HeaderProps> = ({
                         }`}
                     >
                         Assistant
+                    </button>
+
+                    <button
+                        type="button"
+                        onClick={() => onNavigate && onNavigate('drive')}
+                        className={`px-3 py-1.5 font-medium rounded-lg transition-colors whitespace-nowrap ${
+                            activeNav === 'drive'
+                                ? 'bg-slate-100 text-slate-900 font-semibold'
+                                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                        }`}
+                    >
+                        Drive
                     </button>
 
                     <button

@@ -63,6 +63,7 @@ import { captureStudyInviteOnLoad } from './services/studyInvite';
 import { JoinStudyModal } from './components/JoinStudyModal';
 import { StartResearchProjectModal } from './components/StartResearchProjectModal';
 import { ResourceStatusAlertsBanner } from './components/ResourceStatusAlertsBanner';
+import { ResearchDriveDropzone } from './components/ResearchDriveDropzone';
 import {
   searchVerifiedRegistry,
   getResourceStatusAlerts,
@@ -196,7 +197,7 @@ import {
     type S3ASnapshotPayload
 } from './services/s3aBridgeService';
 
-type NavTab = 'search' | 'results' | 'detail' | 'queue' | 'export' | 'connections' | 'assistant' | 'scout' | 'marketplace';
+type NavTab = 'search' | 'results' | 'detail' | 'queue' | 'drive' | 'export' | 'connections' | 'assistant' | 'scout' | 'marketplace';
 
 const App: React.FC = () => {
   // --- AUTH & USER STATE ---
@@ -2380,6 +2381,9 @@ const App: React.FC = () => {
                       isLocalLabOnline={isLocalLabOnline}
                   />
               );
+
+          case 'drive':
+              return <ResearchDriveDropzone actorName={user?.email || user?.name || 'researcher'} />;
 
           case 'marketplace':
               return <CapabilityMarketplace />;
