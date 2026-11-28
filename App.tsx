@@ -65,7 +65,9 @@ import { StartResearchProjectModal } from './components/StartResearchProjectModa
 import { ResourceStatusAlertsBanner } from './components/ResourceStatusAlertsBanner';
 import {
   searchVerifiedRegistry,
+  searchRegistryRemoteFirst,
   getResourceStatusAlerts,
+  fetchResourceStatusAlertsRemoteFirst,
   upgradeWorkspaceResourceAlert,
   type ResourceStatusAlert,
 } from './services/registryService';
@@ -221,6 +223,12 @@ const App: React.FC = () => {
 
   const [s3aState, setS3AState] = useState<S3ASessionState>(getS3ASessionState());
   const [resourceStatusAlerts, setResourceStatusAlerts] = useState<ResourceStatusAlert[]>(() => getResourceStatusAlerts());
+
+  useEffect(() => {
+    void fetchResourceStatusAlertsRemoteFirst().then((alerts) => {
+      if (alerts.length > 0) setResourceStatusAlerts(alerts);
+    });
+  }, []);
   const [showS3AInspector, setShowS3AInspector] = useState(false);
 
   useEffect(() => {
@@ -715,7 +723,7 @@ const App: React.FC = () => {
 
     try {
       // Zero-token Verified Paper Registry lookup FIRST before LLM / external calls
-      const registryResult = searchVerifiedRegistry(searchQuery);
+      const registryResult = await searchRegistryRemoteFirst(searchQuery);
       if (registryResult.hits.length > 0) {
         setPapers(registryResult.hits);
       }

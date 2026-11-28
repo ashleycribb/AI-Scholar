@@ -65,6 +65,13 @@ const REGISTRY_STORAGE_KEY = 's3a_verified_paper_registry_v1';
 const ALERTS_STORAGE_KEY = 's3a_resource_status_alerts_v1';
 const WORKSPACE_EDGES_KEY = 's3a_uses_resource_edges_v1';
 
+export function getRemoteRegistryUrl(): string | null {
+  const metaEnv = (import.meta as { env?: Record<string, string | undefined> }).env;
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  const raw = (metaEnv?.VITE_S3A_REGISTRY_URL ?? proc?.env?.VITE_S3A_REGISTRY_URL ?? '').trim();
+  return raw ? raw.replace(/\/+$/, '') : null;
+}
+
 interface WorkspaceEdge {
   workspace_id: string;
   canonical_id: string;
@@ -214,4 +221,64 @@ export function upgradeWorkspaceResourceAlert(canonicalId: string, newVersionTag
   const remaining = getResourceStatusAlerts().filter((a) => a.canonical_id !== canonicalId);
   memoryAlerts = remaining;
   saveToStorage(ALERTS_STORAGE_KEY, remaining);
+}
+
+/**
+ * Query live Cloud Run /api/v1/registry/search when VITE_S3A_REGISTRY_URL is configured,
+ * gracefully falling back to local .srs cache when offline.
+ */
+export async function searchRegistryRemoteFirst(
+  query: string,
+  limit = 20,
+): Promise<RegistrySearchResult> {
+  const remoteUrl = getRemoteRegistryUrl();
+  if (remoteUrl) {
+    try {
+      const url = `${remoteUrl}/api/v1/registry/search?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`;
+      const resp = await fetch(url, { method: 'GET' });
+      if (resp.ok) {
+        const data = (await resp.json()) as { hits?: VerifiedRegistryEntry[] };
+        const hits: ResearchPaper[] = (data.hits ?? []).map((entry) => ({
+          id: entry.canonical_id,
+          title: entry.title,
+          authors: (entry.authors ?? []).join(', '),
+          year: entry.year,
+          abstract: entry.abstract,
+          doi: entry.canonical_id.startsWith('10.') ? entry.canonical_id : undefined,
+          sourceURL: entry.url,
+          pdfURL: entry.pdf_url,
+          isOpenAccess: true,
+          isRetracted: entry.status === 'retracted' || entry.status === 'withdrawn',
+          enrichmentSource: `Verified Source of Truth · ${entry.version_tag} · 0 Tokens`,
+        }));
+        return { hits, llmTokensUsed: 0, fromRegistry: hits.length > 0 };
+      }
+    } catch {
+      // Fall back to local .srs cache when offline.
+    }
+  }
+  return searchVerifiedRegistry(query, limit);
+}
+
+/**
+ * Fetch active version/retraction alerts from Cloud Run /api/v1/registry/alerts
+ * when VITE_S3A_REGISTRY_URL is configured, falling back to local cache offline.
+ */
+export async function fetchResourceStatusAlertsRemoteFirst(
+  workspaceId?: string,
+): Promise<ResourceStatusAlert[]> {
+  const remoteUrl = getRemoteRegistryUrl();
+  if (remoteUrl) {
+    try {
+      const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : '';
+      const resp = await fetch(`${remoteUrl}/api/v1/registry/alerts${qs}`, { method: 'GET' });
+      if (resp.ok) {
+        const data = (await resp.json()) as { alerts?: ResourceStatusAlert[] };
+        return data.alerts ?? [];
+      }
+    } catch {
+      // Fall back to local cache offline.
+    }
+  }
+  return getResourceStatusAlerts(workspaceId);
 }
