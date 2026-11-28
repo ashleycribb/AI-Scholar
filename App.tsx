@@ -62,6 +62,13 @@ import { StudyInviteBanner } from './components/StudyInviteBanner';
 import { captureStudyInviteOnLoad } from './services/studyInvite';
 import { JoinStudyModal } from './components/JoinStudyModal';
 import { StartResearchProjectModal } from './components/StartResearchProjectModal';
+import { ResourceStatusAlertsBanner } from './components/ResourceStatusAlertsBanner';
+import {
+  searchVerifiedRegistry,
+  getResourceStatusAlerts,
+  upgradeWorkspaceResourceAlert,
+  type ResourceStatusAlert,
+} from './services/registryService';
 import { 
     getFirstRunConsentTime, 
     getUserMode, 
@@ -213,6 +220,7 @@ const App: React.FC = () => {
   const [isCheckingS3A, setIsCheckingS3A] = useState<boolean>(false);
 
   const [s3aState, setS3AState] = useState<S3ASessionState>(getS3ASessionState());
+  const [resourceStatusAlerts, setResourceStatusAlerts] = useState<ResourceStatusAlert[]>(() => getResourceStatusAlerts());
   const [showS3AInspector, setShowS3AInspector] = useState(false);
 
   useEffect(() => {
@@ -706,6 +714,11 @@ const App: React.FC = () => {
     }, { actor: 'human', domain: options.domain, query: searchQuery }).catch(() => {});
 
     try {
+      // Zero-token Verified Paper Registry lookup FIRST before LLM / external calls
+      const registryResult = searchVerifiedRegistry(searchQuery);
+      if (registryResult.hits.length > 0) {
+        setPapers(registryResult.hits);
+      }
       const queryEmbeddingPromise = apiService.precomputeQueryEmbedding(searchQuery);
 
       const { papers: results, hasMore: moreAvailable } = await apiService.searchPapers(
@@ -716,7 +729,9 @@ const App: React.FC = () => {
           {
               // 1. FAST INITIAL PAPERS: Bring out the paper list immediately so the UI is responsive
               onInitialPapers: (initialPapers, hasMoreInitial) => {
-                  setPapers(initialPapers);
+                  const seen = new Set(registryResult.hits.map(h => h.id));
+                  const merged = [...registryResult.hits, ...initialPapers.filter(p => !seen.has(p.id))];
+                  setPapers(merged);
                   setHasMore(hasMoreInitial);
                   setIsLoading(false); // Stop blocking loading state! Papers are on screen!
 
@@ -1587,6 +1602,14 @@ const App: React.FC = () => {
                       </div>
 
                       {error && <ErrorMessage message={error} />}
+
+                      <ResourceStatusAlertsBanner
+                          alerts={resourceStatusAlerts}
+                          onUpgradeOrAcknowledge={(canonicalId, newVersion) => {
+                              upgradeWorkspaceResourceAlert(canonicalId, newVersion);
+                              setResourceStatusAlerts(getResourceStatusAlerts());
+                          }}
+                      />
 
                       {/* Quiet System Execution Indicator */}
                       <SystemExecutionIndicator 
