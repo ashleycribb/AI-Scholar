@@ -2796,6 +2796,8 @@ const App: React.FC = () => {
             settings={userSettings} 
             onSaveSettings={(partial) => setUserSettings(prev => ({ ...prev, ...partial }))}
             activePapers={workspacePapers.length > 0 ? workspacePapers : papers}
+            workspacePapers={workspacePapers}
+            onStagePapers={(newPapers) => newPapers.forEach((p) => handleToggleWorkspacePaper(p))}
             activeSessionId={scoutSessionUuid}
             onOpenDatabaseSettings={() => setShowConnections(true)}
             currentResearchState={convertPapersToS3APayload(

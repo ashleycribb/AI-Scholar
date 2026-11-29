@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, HardDrive, RefreshCw, CheckCircle2, XCircle, Library, Database, AlertCircle } from 'lucide-react';
+import { X, HardDrive, RefreshCw, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
+import { LibraryBridgePanel } from './LibraryBridgePanel';
 import { testLrsConnection, postStatements, LrsError } from '../services/lrsClient';
 import { 
   getLrsCredentials, 
@@ -21,6 +22,8 @@ interface BridgesAndSyncModalProps {
   isOpen: boolean;
   onClose: () => void;
   activePapers?: ResearchPaper[];
+  workspacePapers?: ResearchPaper[];
+  onStagePapers?: (papers: ResearchPaper[]) => void;
   activeSessionId?: string;
   currentResearchState?: S3ASnapshotPayload;
   settings: UserSettings;
@@ -32,6 +35,8 @@ export const BridgesAndSyncModal: React.FC<BridgesAndSyncModalProps> = ({
   isOpen,
   onClose,
   activePapers = [],
+  workspacePapers,
+  onStagePapers,
   activeSessionId,
   currentResearchState,
   settings,
@@ -277,10 +282,10 @@ export const BridgesAndSyncModal: React.FC<BridgesAndSyncModalProps> = ({
   const isOffline = s3aOnline !== true;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-3 sm:p-4">
+      <div className="w-full max-w-3xl max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Modal Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
+        <div className="shrink-0 flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-slate-900 flex items-center justify-center text-white">
               <RefreshCw className="w-4 h-4" />
@@ -299,13 +304,13 @@ export const BridgesAndSyncModal: React.FC<BridgesAndSyncModalProps> = ({
           </button>
         </div>
 
-        <div className="p-6 space-y-6">
-          {/* S3A Local Research Lab / LRS Bridge Card */}
+        <div className="p-5 sm:p-6 space-y-6 overflow-y-auto flex-1">
+          {/* S3A LRS Server Bridge Card */}
           <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/30 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <HardDrive className="w-5 h-5 text-indigo-600" />
-                <span className="text-sm font-bold text-slate-900">S3A Local Research Lab</span>
+                <span className="text-sm font-bold text-slate-900">S3A LRS Server</span>
               </div>
               
               {/* Shared LRS Status Badge: Online (green) or Offline (red) */}
@@ -421,33 +426,11 @@ export const BridgesAndSyncModal: React.FC<BridgesAndSyncModalProps> = ({
             )}
           </div>
 
-          {/* Cloud Reference Library (Scholar Bridge) */}
-          <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/30 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Library className="w-5 h-5 text-amber-600" />
-                <span className="text-sm font-bold text-slate-900">Reference Manager Bridge</span>
-              </div>
-              {onOpenDatabaseSettings && (
-                <button
-                  onClick={() => {
-                    onClose();
-                    onOpenDatabaseSettings();
-                  }}
-                  className="flex items-center gap-1 text-xs text-slate-600 hover:text-slate-900 font-semibold"
-                >
-                  <Database className="w-3.5 h-3.5" />
-                  <span>Database Settings</span>
-                </button>
-              )}
-            </div>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Export bibliographic citations and annotations to your personal reference library.
-            </p>
-            <div className="text-xs text-slate-500">
-              User ID: <span className="font-mono text-slate-700">{settings.scholarBridgeUserId || 'Not configured'}</span>
-            </div>
-          </div>
+          {/* Reference Manager Bridge & Obsidian Vault On-Ramp */}
+          <LibraryBridgePanel
+            papers={workspacePapers ?? activePapers}
+            onStagePapers={(newPapers) => onStagePapers?.(newPapers)}
+          />
         </div>
       </div>
     </div>
