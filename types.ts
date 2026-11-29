@@ -181,6 +181,10 @@ export interface ResearchPaper {
   scholarKey?: string; // The item key in the library if synced
   scholarStatus?: 'synced' | 'pending' | 'error';
 
+  // Reference Manager & Obsidian Bridge Provenance
+  importSource?: 'zotero' | 'mendeley' | 'endnote' | 'reference-file' | 'obsidian';
+  importOriginLabel?: string; // e.g., filename, Zotero collection, or Obsidian note title
+
   // Analysis & Validation
   validation?: ValidationResult;
   savedAnalysis?: PaperAnalysis;

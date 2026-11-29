@@ -95,6 +95,7 @@ export const ROUTE_POLICY: Rule[] = [
   signedIn("paper-registry-lookup", ["POST"], "/api/registry/lookup", ANY, undefined, "Batch canonical lookup in verified paper registry"),
   signedIn("paper-registry-upsert", ["POST"], "/api/registry/upsert", ANY, undefined, "Write-through promotion of public verified paper metadata"),
   signedIn("paper-registry-alerts", ["GET"], "/api/registry/alerts", ANY, undefined, "Version/retraction alerts from verified paper registry"),
+  signedIn("bridge-zotero", ["GET", "POST"], "/api/bridge/zotero/**", ANY, undefined, "User-scoped Zotero collection sync proxy"),
   signedIn("sources-test", ["POST"], "/api/sources/test-endpoint", RESEARCH_STAFF, undefined, "Outbound endpoint probe"),
   signedIn("sources-propose", ["POST"], "/api/sources/propose", RESEARCH_STAFF, undefined, "Create a proposal and approval token"),
   signedIn("sources-approve", ["POST"], "/api/sources/approve/*", RESEARCH_STAFF, undefined, "Human approval of a source"),

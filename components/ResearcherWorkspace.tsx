@@ -58,8 +58,9 @@ import { FormattedReport } from './FormattedReport';
 import { FrequentlyCitedPanel } from './FrequentlyCitedPanel';
 import { NoteSaveStatus, saveNoteLocally, type NoteSaveState } from './NoteSaveStatus';
 import { loadWorkspace, noteIdForProject } from '../services/localWorkspaceLog';
+import { LibraryBridgePanel } from './LibraryBridgePanel';
 
-export type WorkspaceTab = 'overview' | 'papers' | 'analytics' | 'frequently-cited' | 'evidence' | 'notes' | 'ai-assistant' | 'snapshots';
+export type WorkspaceTab = 'overview' | 'papers' | 'analytics' | 'frequently-cited' | 'evidence' | 'notes' | 'ai-assistant' | 'bridge' | 'snapshots';
 export type EvidenceSubTab = 'matrix' | 'claims' | 'pdf_claims' | 'collaboration' | 'protocol';
 
 interface ResearcherWorkspaceProps {
@@ -540,17 +541,18 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     // Live PRISMA Flow Metrics derived from session
     const prismaMetrics = useMemo(() => {
         const identified = searchResults.length;
+        const identifiedViaOther = papers.filter(p => Boolean(p.importSource)).length;
         const dedupKeys = new Set<string>();
         searchResults.forEach(p => {
             const key = p.doi?.trim().toLowerCase() || p.title.trim().toLowerCase();
             dedupKeys.add(key);
         });
         const deduplicated = identified > 0 ? dedupKeys.size : 0;
-        const screened = identified > 0 ? deduplicated : papers.length;
+        const screened = identified > 0 ? deduplicated + identifiedViaOther : papers.length;
         const included = papers.length;
-        const excluded = identified > 0 ? Math.max(0, deduplicated - included) : 0;
-        return { identified, deduplicated, screened, included, excluded };
-    }, [searchResults, papers.length]);
+        const excluded = identified > 0 ? Math.max(0, deduplicated - Math.max(0, included - identifiedViaOther)) : 0;
+        return { identified, identifiedViaOther, deduplicated, screened, included, excluded };
+    }, [searchResults, papers]);
 
     // Metrics for the Overview tab
     const corpusMetrics = useMemo(() => {
@@ -1098,6 +1100,21 @@ ${reviewNotes.length > 0 ? reviewNotes.map(n => `### [${n.tag}] ${n.author} (${n
                     <button
                         type="button"
                         role="tab"
+                        aria-selected={activeTab === 'bridge'}
+                        onClick={() => setActiveTab('bridge')}
+                        className={`inline-flex items-center gap-2 px-3 py-2 text-xs rounded-t-lg border-b-2 transition-all ${
+                            activeTab === 'bridge'
+                                ? 'border-slate-900 text-slate-900 font-semibold bg-white'
+                                : 'border-transparent text-slate-500 hover:text-slate-900 hover:bg-slate-50 font-medium'
+                        }`}
+                    >
+                        <FolderGit2 className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Bridge</span>
+                    </button>
+
+                    <button
+                        type="button"
+                        role="tab"
                         aria-selected={activeTab === 'snapshots'}
                         onClick={() => setActiveTab('snapshots')}
                         className={`inline-flex items-center gap-2 px-3 py-2 text-xs rounded-t-lg border-b-2 transition-all ${
@@ -1454,8 +1471,16 @@ ${reviewNotes.length > 0 ? reviewNotes.map(n => `### [${n.tag}] ${n.author} (${n
                             />
                         </div>
 
-                        <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <div className="flex items-center gap-3 text-xs text-slate-500">
                             <span>Showing {filteredPapers.length} of {papers.length}</span>
+                            <button
+                                type="button"
+                                onClick={() => setActiveTab('bridge')}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
+                            >
+                                <FolderGit2 className="w-3 h-3" />
+                                <span>Library / Obsidian Bridge</span>
+                            </button>
                         </div>
                     </div>
 
@@ -1502,6 +1527,14 @@ ${reviewNotes.length > 0 ? reviewNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                                     title={`Verified via ${paper.registrySource || 'GCP Registry'}${paper.verifiedAt ? ` (${paper.verifiedAt})` : ''}`}
                                                 >
                                                     ✓ Registry Verified
+                                                </span>
+                                            )}
+                                            {paper.importSource && (
+                                                <span
+                                                    className="px-2 py-0.5 text-[10px] font-semibold bg-amber-50 text-amber-800 rounded border border-amber-200"
+                                                    title={paper.importOriginLabel ? `Imported from ${paper.importSource}: ${paper.importOriginLabel}` : `Imported from ${paper.importSource}`}
+                                                >
+                                                    {paper.importSource === 'obsidian' ? 'Obsidian Vault' : `Library: ${paper.importSource}`}
                                                 </span>
                                             )}
                                             {paper.isOpenAccess && (
@@ -2041,11 +2074,16 @@ ${reviewNotes.length > 0 ? reviewNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                         Query: {researchQuestion || searchQuery || 'No active search query'}
                                     </span>
                                 </div>
-                                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                                <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
                                         <span className="text-[10px] text-slate-400 font-medium uppercase">Records Identified</span>
                                         <p className="text-lg font-bold text-slate-900 mt-0.5">{prismaMetrics.identified}</p>
                                         <span className="text-[10px] text-slate-500">From search results</span>
+                                    </div>
+                                    <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
+                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Other Methods</span>
+                                        <p className="text-lg font-bold text-indigo-700 mt-0.5">{prismaMetrics.identifiedViaOther}</p>
+                                        <span className="text-[10px] text-slate-500">Reference Library / Vault</span>
                                     </div>
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
                                         <span className="text-[10px] text-slate-400 font-medium uppercase">Deduplicated</span>
@@ -2712,6 +2750,17 @@ ${reviewNotes.length > 0 ? reviewNotes.map(n => `### [${n.tag}] ${n.author} (${n
                         </button>
                     </form>
                 </div>
+            )}
+
+            {/* TAB: REFERENCE MANAGER & OBSIDIAN BRIDGE */}
+            {activeTab === 'bridge' && (
+                <LibraryBridgePanel
+                    papers={papers}
+                    onStagePapers={(newPapers) => {
+                        if (!onAddPaper) return;
+                        newPapers.forEach((p) => onAddPaper(p));
+                    }}
+                />
             )}
 
             {/* TAB 6: SNAPSHOTS & LOCAL LAB */}

@@ -10,6 +10,7 @@ import { createGeminiProxyRouter } from "./server/geminiProxy";
 import { createEmbedRouter, createEmbedderFromEnv } from "./server/embed/embedRoute";
 import { createLLMService } from "./server/llm";
 import { registerPaperRegistryRoutes } from "./server/paperRegistryRoutes";
+import { registerZoteroBridgeRoutes } from "./server/zoteroBridgeRoutes";
 import { WorkspaceMcpServer } from "./services/mcp-server-impl";
 import { 
   registerCapabilityPackInRegistry, 
@@ -222,6 +223,7 @@ async function startServer() {
 
   // --- Verified Paper Registry Proxy (GCP Cloud Run + local fallback) ---
   registerPaperRegistryRoutes(app);
+  registerZoteroBridgeRoutes(app);
 
   // --- OpenAlex Proxy Routes ---
   app.get("/api/openalex/autocomplete", async (req, res) => {

@@ -144,12 +144,13 @@ export const IRBInspectionView: React.FC<IRBInspectionViewProps> = ({
   // Live PRISMA Counts
   const prisma = useMemo(() => {
     const identified = searchResults.length;
+    const identifiedViaOther = workspacePapers.filter(p => Boolean(p.importSource)).length;
     const dedup = new Set(searchResults.map(p => p.doi?.trim().toLowerCase() || p.title.trim().toLowerCase())).size;
-    const screened = identified > 0 ? dedup : workspacePapers.length;
+    const screened = identified > 0 ? dedup + identifiedViaOther : workspacePapers.length;
     const included = workspacePapers.length;
-    const excluded = identified > 0 ? Math.max(0, dedup - included) : 0;
-    return { identified, deduplicated: dedup, screened, included, excluded };
-  }, [searchResults, workspacePapers.length]);
+    const excluded = identified > 0 ? Math.max(0, dedup - Math.max(0, included - identifiedViaOther)) : 0;
+    return { identified, identifiedViaOther, deduplicated: dedup, screened, included, excluded };
+  }, [searchResults, workspacePapers]);
 
   // Automated IRB Pre-Screening Checks
   const complianceChecks = useMemo<ComplianceCheckResult[]>(() => {
@@ -477,9 +478,10 @@ export const IRBInspectionView: React.FC<IRBInspectionViewProps> = ({
           </p>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
           {[
-            { label: 'Identified', val: prisma.identified },
+            { label: 'Identified (Search)', val: prisma.identified },
+            { label: 'Other Methods (Library)', val: prisma.identifiedViaOther },
             { label: 'Deduplicated', val: prisma.deduplicated },
             { label: 'Screened', val: prisma.screened },
             { label: 'Included', val: prisma.included },
@@ -557,6 +559,11 @@ export const IRBInspectionView: React.FC<IRBInspectionViewProps> = ({
                     {p.registryStatus === 'verified' && (
                       <span className="px-2 py-0.5 text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded">
                         ✓ Registry Verified
+                      </span>
+                    )}
+                    {p.importSource && (
+                      <span className="px-2 py-0.5 text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 rounded">
+                        Imported: {p.importSource}{p.importOriginLabel ? ` (${p.importOriginLabel})` : ''}
                       </span>
                     )}
                     <span className="px-2 py-0.5 text-[10px] font-medium bg-indigo-50 text-indigo-700 rounded">
