@@ -431,3 +431,83 @@ Return ONLY a JSON array of strings (for example: ["causal inference", "human-AI
         .slice(0, 8);
 };
 
+export interface ExtractedStructuredClaim {
+    paperId: string;
+    claim: string;
+    method: string;
+    finding: string;
+    limitation: string;
+    provenance: 'Abstract-derived' | 'Full-text PDF';
+}
+
+export const extractStructuredClaims = async (
+    papers: ResearchPaper[],
+    model?: ModelDefinition
+): Promise<ExtractedStructuredClaim[]> => {
+    const candidates = papers.filter(p => (p.abstract && p.abstract.trim().length > 20) || p.title);
+    if (candidates.length === 0) return [];
+
+    const paperBundle = candidates.slice(0, 12).map(p => ({
+        paperId: p.id,
+        title: p.title.replace(/\s+/g, ' ').trim(),
+        authors: p.authors,
+        year: p.year,
+        abstract: (p.abstract || '').replace(/\s+/g, ' ').trim()
+    }));
+
+    const prompt = `Analyze the following research papers and extract one primary structured empirical/theoretical claim per paper based strictly on its abstract.
+Return ONLY a JSON array where each object has:
+- paperId: exact paperId from input
+- claim: concise core claim or hypothesis (1-2 sentences)
+- method: study design, methodology, or analytical approach mentioned (or "Not specified in abstract")
+- finding: key empirical or theoretical result reported (or "Not specified in abstract")
+- limitation: stated limitation, scope constraint, or caveat (or "Not stated in abstract")
+
+Papers:
+${JSON.stringify(paperBundle)}`;
+
+    const response = await runWithRetry<GenerateContentResponse>(() => ai.models.generateContent({
+        model: model?.id || 'gemini-2.5-flash',
+        contents: prompt,
+        config: {
+            systemInstruction: 'Extract structured scholarly claims strictly from the provided abstracts. Do not invent facts or cite unprovided PDF sections.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        paperId: { type: Type.STRING },
+                        claim: { type: Type.STRING },
+                        method: { type: Type.STRING },
+                        finding: { type: Type.STRING },
+                        limitation: { type: Type.STRING }
+                    },
+                    required: ['paperId', 'claim', 'method', 'finding', 'limitation']
+                }
+            }
+        }
+    }));
+
+    const raw = response.text?.trim();
+    if (!raw) {
+        throw new Error('Empty response from claim extraction model.');
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+        throw new Error('Invalid claim extraction format.');
+    }
+
+    const clean = (val: unknown, fallback: string) =>
+        String(val || '').replace(/\s+/g, ' ').trim() || fallback;
+
+    return parsed.map((item: any) => ({
+        paperId: String(item.paperId || ''),
+        claim: clean(item.claim, 'No claim extracted.'),
+        method: clean(item.method, 'Not specified in abstract'),
+        finding: clean(item.finding, 'Not specified in abstract'),
+        limitation: clean(item.limitation, 'Not stated in abstract'),
+        provenance: 'Abstract-derived' as const
+    }));
+};
+

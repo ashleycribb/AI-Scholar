@@ -56,21 +56,15 @@ export interface LrsSystemStatus {
     totalStatements: number;
     dbEngine: string;
     endpoint: string;
-    githubRepo: string;
+    githubRepo?: string;
   };
-  learnMcpXapi: {
-    status: 'active' | 'degraded' | 'offline';
-    version: string;
-    mcpToolsRegistered: number;
-    githubRepo: string;
-  };
-  duckDbVerticalLrs: {
-    status: 'active' | 'degraded' | 'offline';
+  s3aLrs?: {
+    status: string;
     totalStatements: number;
     dbEngine: string;
-    activeSessionsCount: number;
     endpoint: string;
-    githubRepo: string;
+    aboutEndpoint?: string;
+    remoteUrl?: string;
   };
 }
 
@@ -254,26 +248,18 @@ export const fetchLrsStatus = async (): Promise<LrsSystemStatus> => {
   }
 
   return {
+    s3aLrs: {
+      status: 'offline',
+      totalStatements: localSqlLrsStatements.length,
+      dbEngine: 'S3A LRS Server (xAPI 1.0.3)',
+      endpoint: '/api/xapi/statements',
+      aboutEndpoint: '/api/xapi/about'
+    },
     yetSqlLrs: {
       status: 'active',
       totalStatements: localSqlLrsStatements.length,
-      dbEngine: 'Yet SQL LRS (PostgreSQL / SQLite Engine)',
-      endpoint: '/api/lrs/sql-lrs/statements',
-      githubRepo: 'https://github.com/yetanalytics/lrsql'
-    },
-    learnMcpXapi: {
-      status: 'active',
-      version: '0.1.0-learnmcp',
-      mcpToolsRegistered: 3,
-      githubRepo: 'https://github.com/DavidLMS/learnmcp-xapi'
-    },
-    duckDbVerticalLrs: {
-      status: 'active',
-      totalStatements: localDuckDbLrsStatements.length,
-      dbEngine: 'DuckDB Vertical Columnar Engine',
-      activeSessionsCount: new Set(localDuckDbLrsStatements.map(s => s.context?.sessionUuid).filter(Boolean)).size,
-      endpoint: '/api/lrs/duckdb-lrs/statements',
-      githubRepo: 'https://github.com/duckdb/duckdb'
+      dbEngine: 'S3A LRS Server (xAPI 1.0.3)',
+      endpoint: '/api/xapi/statements'
     }
   };
 };
@@ -312,13 +298,13 @@ export const fetchAgentDuckDbStatements = async (sessionUuid?: string, userRole?
     if (sessionUuid) params.append('sessionUuid', sessionUuid);
     const queryString = params.toString() ? `?${params.toString()}` : '';
 
-    const res = await fetch(`/api/lrs/duckdb-lrs/statements${queryString}`, { credentials: 'same-origin' });
+    const res = await fetch(`/api/lrs/sql-lrs/statements${queryString}`, { credentials: 'same-origin' });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data.statements)) return mergeById(data.statements, ownLocalAgent(sessionUuid, userRole));
     }
   } catch (e) {
-    console.warn('[DuckDB Vertical LRS] Fetching local fallback:', e);
+    console.warn('[Agent LRS] Fetching local fallback:', e);
   }
 
   // Local Fallback Filtering

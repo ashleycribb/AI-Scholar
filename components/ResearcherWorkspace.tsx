@@ -37,11 +37,18 @@ import {
     Award,
     FileCode,
     BarChart3,
-    Hash
+    Hash,
+    Edit3,
+    Tag,
+    Link2,
+    X,
+    RefreshCw
 } from 'lucide-react';
 import type { AnalysisResult, ModelDefinition, ResearchPaper, SummaryLength, SummaryStyle } from '../types';
 import * as apiService from '../services/apiService';
-import { checkS3ALocalHealth } from '../services/s3aBridgeService';
+import type { ExtractedStructuredClaim } from '../services/geminiService';
+import { checkS3ALrsHealth } from '../services/s3aBridgeService';
+import { isLiveLabHandoffAvailable } from '../services/s3aLiveLabHandoff';
 import { emitStatement } from '../services/s3aWasmService';
 import { recordAgentStatement, generateSessionUuid } from '../services/lrsService';
 import { trackExplorerPrompt, trackExplorerAiResponse } from '../services/explorerTrackingService';
@@ -77,6 +84,8 @@ interface ResearcherWorkspaceProps {
     selectedDomain?: string;
     onRetrySearchSynthesis?: () => void;
     model?: ModelDefinition;
+    activeTab?: WorkspaceTab;
+    onTabChange?: (tab: WorkspaceTab) => void;
 }
 
 export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
@@ -90,7 +99,7 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     searchQuery = '',
     activeSearchSources = ['OpenAlex', 'Semantic Scholar', 'Crossref'],
     onCitePaper,
-    projectName = 'Doctoral Dissertation',
+    projectName = 'Literature Review',
     searchResults = [],
     searchAnalysis = null,
     searchSummary = '',
@@ -100,9 +109,16 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     summaryStyle = 'paragraph',
     selectedDomain,
     onRetrySearchSynthesis,
-    model
+    model,
+    activeTab: controlledActiveTab,
+    onTabChange
 }) => {
-    const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
+    const [internalActiveTab, setInternalActiveTab] = useState<WorkspaceTab>('overview');
+    const activeTab = controlledActiveTab ?? internalActiveTab;
+    const setActiveTab = (tab: WorkspaceTab) => {
+        setInternalActiveTab(tab);
+        onTabChange?.(tab);
+    };
     const [analyticsScope, setAnalyticsScope] = useState<'staged' | 'search'>('staged');
     const [evidenceSubTab, setEvidenceSubTab] = useState<EvidenceSubTab>('matrix');
     const [searchTerm, setSearchTerm] = useState('');
@@ -168,11 +184,12 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
         }
     }, [activeTab, analyticsScope, papers.length, stagedPaperSignature, summarizedSignature, isStagedSummaryLoading, handleGenerateStagedSynthesis]);
     
-    // S3A Local Lab Bridge health status
+    // S3A LRS Server health status via /api/xapi/about -> https://34.74.163.88.sslip.io/xapi/about
+    const liveLabAvailable = isLiveLabHandoffAvailable();
     const [isS3AOnline, setIsS3AOnline] = useState<boolean>(false);
     useEffect(() => {
         let mounted = true;
-        checkS3ALocalHealth().then(online => {
+        checkS3ALrsHealth().then(({ online }) => {
             if (mounted) setIsS3AOnline(online);
         }).catch(() => {
             if (mounted) setIsS3AOnline(false);
@@ -180,17 +197,175 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
         return () => { mounted = false; };
     }, []);
 
-    // Qualitative Research Synthesis Notes
-    const [researchNotes, setResearchNotes] = useState<string>(() => {
-        const defaultNotes = `# Research Synthesis Notes: ${projectName}\n\n## Core Inquiry\n${searchQuery || 'Investigation into foundational scholarly literature and empirical methodologies.'}\n\n## Emerging Themes\n- Comparative methodology across selected works\n- Methodological gaps and sample constraints\n- Evidence corroboration across empirical and theoretical papers\n\n## Working Hypotheses & Claims\n- Synthesized from candidate literature review`;
-        return defaultNotes;
+    // Editable Research Question / Review Scope (persisted in localStorage)
+    const [researchQuestion, setResearchQuestion] = useState<string>(() => {
+        try {
+            const saved = localStorage.getItem('scholar_workspace_research_question');
+            if (saved && saved.trim()) return saved;
+        } catch {}
+        return searchQuery || '';
     });
+    const [reviewScopeLabel, setReviewScopeLabel] = useState<string>(() => {
+        try {
+            const saved = localStorage.getItem('scholar_workspace_scope_label');
+            if (saved && saved.trim()) return saved;
+        } catch {}
+        return projectName || 'Literature Review';
+    });
+    const [isEditingScope, setIsEditingScope] = useState(false);
+    const [draftQuestion, setDraftQuestion] = useState(researchQuestion);
+    const [draftScopeLabel, setDraftScopeLabel] = useState(reviewScopeLabel);
+    const [hasCustomQuestion, setHasCustomQuestion] = useState<boolean>(() => {
+        try {
+            return Boolean(localStorage.getItem('scholar_workspace_research_question'));
+        } catch {
+            return false;
+        }
+    });
+
+    useEffect(() => {
+        if (searchQuery && !hasCustomQuestion) {
+            setResearchQuestion(searchQuery);
+            setDraftQuestion(searchQuery);
+        }
+    }, [searchQuery, hasCustomQuestion]);
+
+    const handleSaveResearchScope = () => {
+        const nextQ = draftQuestion.trim();
+        const nextLabel = draftScopeLabel.trim() || 'Literature Review';
+        setResearchQuestion(nextQ);
+        setReviewScopeLabel(nextLabel);
+        setHasCustomQuestion(Boolean(nextQ));
+        setIsEditingScope(false);
+        try {
+            if (nextQ) localStorage.setItem('scholar_workspace_research_question', nextQ);
+            else localStorage.removeItem('scholar_workspace_research_question');
+            localStorage.setItem('scholar_workspace_scope_label', nextLabel);
+        } catch {}
+    };
+
+    // Multi-Note Workspace State
+    interface WorkspaceNote {
+        id: string;
+        title: string;
+        content: string;
+        tags: string[];
+        linkedPaperIds: string[];
+        updatedAt: string;
+    }
+
+    const NOTES_STORAGE_KEY = 'scholar_workspace_multi_notes_v1';
+    const [notesList, setNotesList] = useState<WorkspaceNote[]>(() => {
+        try {
+            const raw = localStorage.getItem(NOTES_STORAGE_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+            }
+        } catch {}
+        return [
+            {
+                id: 'note-default',
+                title: searchQuery ? `Synthesis: ${searchQuery.slice(0, 48)}` : 'Literature Synthesis Notes',
+                content: searchQuery
+                    ? `# ${searchQuery}\n\n## Key Observations\n- \n`
+                    : '# Literature Synthesis Notes\n\n## Key Observations\n- \n',
+                tags: ['Synthesis'],
+                linkedPaperIds: [],
+                updatedAt: new Date().toISOString()
+            }
+        ];
+    });
+    const [activeNoteId, setActiveNoteId] = useState<string>(() => notesList[0]?.id || 'note-default');
+    const [newTagInput, setNewTagInput] = useState('');
+    const [notesFilter, setNotesFilter] = useState('');
+    const [noteToast, setNoteToast] = useState<string | null>(null);
+    const [addedNoteKey, setAddedNoteKey] = useState<string | null>(null);
     const [notesCopied, setNotesCopied] = useState(false);
 
-    // Notes are stored on this computer as append-only records (services/localWorkspaceLog.ts).
-    // "Saved" is shown only after the IndexedDB write confirms; failures show "Not saved" + Retry.
-    const noteId = noteIdForProject(projectName);
-    const defaultNotesRef = useRef<string>(researchNotes);
+    const activeNote = useMemo(
+        () => notesList.find(n => n.id === activeNoteId) || notesList[0],
+        [notesList, activeNoteId]
+    );
+    const researchNotes = activeNote?.content || '';
+
+    useEffect(() => {
+        try {
+            localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(notesList));
+        } catch {}
+    }, [notesList]);
+
+    const updateActiveNote = (patch: Partial<WorkspaceNote>) => {
+        if (!activeNote) return;
+        setNotesList(prev =>
+            prev.map(n =>
+                n.id === activeNote.id
+                    ? { ...n, ...patch, updatedAt: new Date().toISOString() }
+                    : n
+            )
+        );
+    };
+
+    const handleCreateNote = () => {
+        const id = `note-${Date.now()}`;
+        const newNote: WorkspaceNote = {
+            id,
+            title: `Untitled Note ${notesList.length + 1}`,
+            content: '',
+            tags: [],
+            linkedPaperIds: [],
+            updatedAt: new Date().toISOString()
+        };
+        setNotesList(prev => [newNote, ...prev]);
+        setActiveNoteId(id);
+    };
+
+    const handleDeleteNote = (id: string) => {
+        setNotesList(prev => {
+            const remaining = prev.filter(n => n.id !== id);
+            if (remaining.length === 0) {
+                const fallback: WorkspaceNote = {
+                    id: `note-${Date.now()}`,
+                    title: 'Literature Synthesis Notes',
+                    content: '',
+                    tags: [],
+                    linkedPaperIds: [],
+                    updatedAt: new Date().toISOString()
+                };
+                setActiveNoteId(fallback.id);
+                return [fallback];
+            }
+            if (activeNoteId === id) {
+                setActiveNoteId(remaining[0].id);
+            }
+            return remaining;
+        });
+    };
+
+    const appendToNotesWithFeedback = (snippet: string, paperId?: string, feedbackKey?: string) => {
+        if (!activeNote) return;
+        const cleanSnippet = snippet.trim();
+        setNotesList(prev =>
+            prev.map(n => {
+                if (n.id !== activeNote.id) return n;
+                const nextContent = n.content ? `${n.content.trimEnd()}\n\n${cleanSnippet}` : cleanSnippet;
+                const nextLinked = paperId && !n.linkedPaperIds.includes(paperId)
+                    ? [...n.linkedPaperIds, paperId]
+                    : n.linkedPaperIds;
+                return { ...n, content: nextContent, linkedPaperIds: nextLinked, updatedAt: new Date().toISOString() };
+            })
+        );
+        notesEditedRef.current = true;
+        if (feedbackKey) {
+            setAddedNoteKey(feedbackKey);
+            setTimeout(() => setAddedNoteKey(prev => (prev === feedbackKey ? null : prev)), 2000);
+        }
+        setNoteToast(`Added to "${activeNote.title}"`);
+        setTimeout(() => setNoteToast(prev => (prev?.startsWith('Added to') ? null : prev)), 2500);
+    };
+
+    // Legacy localWorkspaceLog sync for compatibility
+    const noteId = noteIdForProject(reviewScopeLabel);
     const notesEditedRef = useRef<boolean>(false);
     const [isNotePersisted, setIsNotePersisted] = useState<boolean>(false);
     const [lastSavedNotesText, setLastSavedNotesText] = useState<string | null>(null);
@@ -205,13 +380,8 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
                 if (!mounted || !note) return;
                 setIsNotePersisted(true);
                 setLastSavedNotesText(note.text);
-                // Don't overwrite text the researcher started typing before the load finished.
-                if (!notesEditedRef.current) setResearchNotes(note.text);
             })
-            .catch(err => {
-                console.warn('[Local notes] Could not load saved notes:', err);
-                if (mounted) setNoteSaveState('error');
-            });
+            .catch(() => {});
         return () => {
             mounted = false;
             if (savedLabelTimerRef.current) clearTimeout(savedLabelTimerRef.current);
@@ -219,8 +389,7 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     }, [noteId]);
 
     const handleSaveResearchNotes = async (manual = false) => {
-        // Autosave on blur skips the untouched starter template; a manual save always writes.
-        if (!manual && !isNotePersisted && researchNotes === defaultNotesRef.current) return;
+        if (!manual && !isNotePersisted && !researchNotes.trim()) return;
         const wasPersisted = isNotePersisted;
         setNoteSaveState('saving');
         const result = await saveNoteLocally({
@@ -230,7 +399,6 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
             lastSavedText: lastSavedNotesText,
         });
         if (result.state === 'error') {
-            console.warn('[Local notes] Save failed:', result.error);
             setNoteSaveState('error');
             return;
         }
@@ -244,10 +412,9 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
         if (savedLabelTimerRef.current) clearTimeout(savedLabelTimerRef.current);
         savedLabelTimerRef.current = setTimeout(() => setNoteSaveState(s => (s === 'saved' ? 'idle' : s)), 2500);
 
-        // Secondary: study statement (consent-gated inside emitStatement). The local write above is the record.
         await emitStatement(wasPersisted ? 'edited' : 'created', {
-            id: `urn:notes:${encodeURIComponent(projectName || 'research-notes')}`,
-            name: `Research Notes: ${projectName || 'Literature Synthesis'}`,
+            id: `urn:notes:${encodeURIComponent(reviewScopeLabel || 'research-notes')}`,
+            name: `Research Notes: ${activeNote?.title || reviewScopeLabel}`,
             type: 'research-notes'
         }, wasPersisted
             ? { actor: 'human', noteLength: result.record.text.length }
@@ -265,19 +432,44 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     const [assistantInput, setAssistantInput] = useState('');
     const [isAssistantResponding, setIsAssistantResponding] = useState(false);
 
-    // Inclusion / Exclusion criteria state
-    const [inclusionCriteria, setInclusionCriteria] = useState<string[]>([
-        'Peer-reviewed scholarly literature or recognized preprint repositories',
-        'Published in target timeframe with full abstract available',
-        'Contains empirical evidence, theoretical models, or systematic review data',
-        'Direct topical relevance to core research inquiry'
-    ]);
+    // Editable Inclusion / Exclusion criteria state (persisted in localStorage)
+    const [inclusionCriteria, setInclusionCriteria] = useState<string[]>(() => {
+        try {
+            const raw = localStorage.getItem('scholar_workspace_inclusion_criteria');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) return parsed;
+            }
+        } catch {}
+        return [
+            'Peer-reviewed scholarly literature or recognized preprint repositories',
+            'Published in target timeframe with full abstract available',
+            'Direct topical relevance to core research inquiry'
+        ];
+    });
+    const [exclusionCriteria, setExclusionCriteria] = useState<string[]>(() => {
+        try {
+            const raw = localStorage.getItem('scholar_workspace_exclusion_criteria');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) return parsed;
+            }
+        } catch {}
+        return [
+            'Retracted works or unverified editorial commentary',
+            'Duplicate works with identical DOIs across multiple aggregators'
+        ];
+    });
+    const [newInclusionInput, setNewInclusionInput] = useState('');
+    const [newExclusionInput, setNewExclusionInput] = useState('');
 
-    const [exclusionCriteria, setExclusionCriteria] = useState<string[]>([
-        'Retracted works or unverified editorial commentary',
-        'Duplicate works with identical DOIs across multiple aggregators',
-        'Non-academic promotional whitepapers'
-    ]);
+    useEffect(() => {
+        try { localStorage.setItem('scholar_workspace_inclusion_criteria', JSON.stringify(inclusionCriteria)); } catch {}
+    }, [inclusionCriteria]);
+
+    useEffect(() => {
+        try { localStorage.setItem('scholar_workspace_exclusion_criteria', JSON.stringify(exclusionCriteria)); } catch {}
+    }, [exclusionCriteria]);
 
     // Filtered papers based on workspace search term
     const filteredPapers = useMemo(() => {
@@ -294,26 +486,71 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
         });
     }, [papers, searchTerm, selectedStudyFilter]);
 
-    // Synthetic claims extracted from selected papers
-    // Abstract-sentence preview only: NOT claim extraction. No category, no confidence, no verification.
-    const synthesizedClaims = useMemo(() => {
-        if (papers.length === 0) return [];
-        return papers.map((paper, index) => {
-            const sentences = (paper.abstract || paper.title)
-                .split(/(?<=[.!?])\s+/)
-                .filter(s => s.length > 25);
-            
-            const claimText = sentences.length > 1 ? sentences[1] : sentences[0] || paper.title;
-            const contextText = sentences.length > 2 ? sentences[2] : '';
+    // Structured Claim Extraction (LLM-backed over staged paper abstracts)
+    const [structuredClaims, setStructuredClaims] = useState<Array<ExtractedStructuredClaim & { id: string; paper: ResearchPaper }>>([]);
+    const [isExtractingClaims, setIsExtractingClaims] = useState(false);
+    const [claimsError, setClaimsError] = useState<string | null>(null);
+    const [claimsSignature, setClaimsSignature] = useState('');
 
-            return {
-                id: `claim-${paper.id || index}`,
-                paper,
-                claim: claimText,
-                supportingContext: contextText
-            };
+    const currentPapersSignature = useMemo(() => papers.map(p => p.id).join('|'), [papers]);
+
+    const handleExtractClaims = React.useCallback(async () => {
+        if (papers.length === 0) {
+            setStructuredClaims([]);
+            return;
+        }
+        setIsExtractingClaims(true);
+        setClaimsError(null);
+        try {
+            const extracted = await apiService.extractStructuredClaims(papers, model);
+            const paperMap = new Map(papers.map(p => [p.id, p]));
+            const mapped = extracted
+                .map((item, idx) => {
+                    const paper = paperMap.get(item.paperId) || papers[idx];
+                    if (!paper) return null;
+                    return {
+                        ...item,
+                        id: `claim-${paper.id || idx}`,
+                        paper
+                    };
+                })
+                .filter((x): x is ExtractedStructuredClaim & { id: string; paper: ResearchPaper } => x !== null);
+            setStructuredClaims(mapped);
+            setClaimsSignature(currentPapersSignature);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to extract structured claims.';
+            setClaimsError(msg);
+        } finally {
+            setIsExtractingClaims(false);
+        }
+    }, [papers, model, currentPapersSignature]);
+
+    useEffect(() => {
+        if (
+            activeTab === 'evidence' &&
+            evidenceSubTab === 'claims' &&
+            papers.length > 0 &&
+            claimsSignature !== currentPapersSignature &&
+            !isExtractingClaims
+        ) {
+            handleExtractClaims();
+        }
+    }, [activeTab, evidenceSubTab, papers.length, claimsSignature, currentPapersSignature, isExtractingClaims, handleExtractClaims]);
+
+    // Live PRISMA Flow Metrics derived from session
+    const prismaMetrics = useMemo(() => {
+        const identified = searchResults.length;
+        const dedupKeys = new Set<string>();
+        searchResults.forEach(p => {
+            const key = p.doi?.trim().toLowerCase() || p.title.trim().toLowerCase();
+            dedupKeys.add(key);
         });
-    }, [papers]);
+        const deduplicated = identified > 0 ? dedupKeys.size : 0;
+        const screened = identified > 0 ? deduplicated : papers.length;
+        const included = papers.length;
+        const excluded = identified > 0 ? Math.max(0, deduplicated - included) : 0;
+        return { identified, deduplicated, screened, included, excluded };
+    }, [searchResults, papers.length]);
 
     // Metrics for the Overview tab
     const corpusMetrics = useMemo(() => {
@@ -350,10 +587,12 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     };
 
     const handleDownloadNotes = () => {
+        const title = activeNote?.title || reviewScopeLabel || 'research_notes';
+        const header = `# ${title}\n${activeNote?.tags?.length ? `Tags: ${activeNote.tags.join(', ')}\n` : ''}\n`;
         const element = document.createElement('a');
-        const file = new Blob([researchNotes], { type: 'text/markdown' });
+        const file = new Blob([`${header}${researchNotes}`], { type: 'text/markdown' });
         element.href = URL.createObjectURL(file);
-        element.download = `${projectName.toLowerCase().replace(/\s+/g, '_')}_notes.md`;
+        element.download = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'research'}_notes.md`;
         document.body.appendChild(element);
         element.click();
         document.body.removeChild(element);
@@ -425,19 +664,57 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
         return papers.find(p => p.id === selectedPdfPaperId) || papers[0];
     }, [papers, selectedPdfPaperId]);
 
-    // Multi-Researcher Project Collaboration & Committee Sign-Off State
-    const [committeeMembers, setCommitteeMembers] = useState<Array<{ id: string; isDemo?: boolean; name: string; role: string; institution: string; status: 'Approved' | 'Review In Progress' | 'Pending Signoff' }>>([
-        { id: 'cm-1', isDemo: true, name: 'Dr. Young Baek', role: 'Dissertation Committee Chair', institution: 'UNC Wilmington', status: 'Approved' },
-        { id: 'cm-2', isDemo: true, name: 'Dr. Sarah Lin', role: 'Methodologist / Quant Lead', institution: 'Graduate Research Council', status: 'Approved' },
-        { id: 'cm-3', isDemo: true, name: 'Dr. Marcus Vance', role: 'External Reader & Examiner', institution: 'University Consortium', status: 'Review In Progress' }
-    ]);
-    const [reviewNotes, setReviewNotes] = useState<Array<{ id: string; isDemo?: boolean; author: string; role: string; date: string; comment: string; tag: string }>>([
-        { id: 'rn-1', isDemo: true, author: 'Dr. Young Baek', role: 'Committee Chair', date: '2026-09-18', comment: 'Methodology matrix demonstrates sufficient empirical corroboration across primary multi-source registries. Proceed with chapter 2 synthesis.', tag: 'Methodology Signoff' },
-        { id: 'rn-2', isDemo: true, author: 'Dr. Sarah Lin', role: 'Methodologist', date: '2026-09-19', comment: 'Ensure open-access preprints are clearly differentiated from blinded peer-reviewed publications in PRISMA flow.', tag: 'PRISMA Audit' }
-    ]);
+    // Optional Collaboration & Committee Sign-Off State (Solo mode by default, zero demo placeholders)
+    const [isCollaborationEnabled, setIsCollaborationEnabled] = useState<boolean>(() => {
+        try { return localStorage.getItem('scholar_workspace_collab_enabled') === 'true'; } catch { return false; }
+    });
+    const [committeeMembers, setCommitteeMembers] = useState<Array<{ id: string; name: string; role: string; institution: string; status: 'Approved' | 'Review In Progress' | 'Pending Signoff' }>>(() => {
+        try {
+            const raw = localStorage.getItem('scholar_workspace_committee_members');
+            return raw ? JSON.parse(raw) : [];
+        } catch { return []; }
+    });
+    const [reviewNotes, setReviewNotes] = useState<Array<{ id: string; author: string; role: string; date: string; comment: string; tag: string }>>(() => {
+        try {
+            const raw = localStorage.getItem('scholar_workspace_review_notes');
+            return raw ? JSON.parse(raw) : [];
+        } catch { return []; }
+    });
+    const [newMemberName, setNewMemberName] = useState('');
+    const [newMemberRole, setNewMemberRole] = useState('Reviewer');
+    const [newMemberInstitution, setNewMemberInstitution] = useState('');
+    const [newMemberStatus, setNewMemberStatus] = useState<'Approved' | 'Review In Progress' | 'Pending Signoff'>('Pending Signoff');
     const [newReviewAuthor, setNewReviewAuthor] = useState('');
     const [newReviewComment, setNewReviewComment] = useState('');
     const [newReviewTag, setNewReviewTag] = useState('Methodology Feedback');
+
+    useEffect(() => {
+        try { localStorage.setItem('scholar_workspace_collab_enabled', String(isCollaborationEnabled)); } catch {}
+    }, [isCollaborationEnabled]);
+
+    useEffect(() => {
+        try { localStorage.setItem('scholar_workspace_committee_members', JSON.stringify(committeeMembers)); } catch {}
+    }, [committeeMembers]);
+
+    useEffect(() => {
+        try { localStorage.setItem('scholar_workspace_review_notes', JSON.stringify(reviewNotes)); } catch {}
+    }, [reviewNotes]);
+
+    const handleAddCommitteeMember = () => {
+        if (!newMemberName.trim()) return;
+        setCommitteeMembers(prev => [
+            ...prev,
+            {
+                id: `cm-${Date.now()}`,
+                name: newMemberName.trim(),
+                role: newMemberRole.trim() || 'Reviewer',
+                institution: newMemberInstitution.trim() || 'Independent',
+                status: newMemberStatus
+            }
+        ]);
+        setNewMemberName('');
+        setNewMemberInstitution('');
+    };
 
     const handleAddReviewNote = () => {
         if (!newReviewAuthor.trim() || !newReviewComment.trim()) return;
@@ -445,7 +722,7 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
             {
                 id: `rn-${Date.now()}`,
                 author: newReviewAuthor.trim(),
-                role: 'Committee Reviewer',
+                role: 'Reviewer',
                 date: new Date().toISOString().slice(0, 10),
                 comment: newReviewComment.trim(),
                 tag: newReviewTag
@@ -456,23 +733,19 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     };
 
     const handleExportCommitteeReport = () => {
-        // DEMO sample entries (isDemo) are never exported: only entries the user recorded go into the dossier.
-        const exportMembers = committeeMembers.filter(m => !m.isDemo);
-        const exportNotes = reviewNotes.filter(n => !n.isDemo);
         const report = `# Research Committee Review & Audit Dossier
-**Project:** ${projectName}
+**Review Scope:** ${reviewScopeLabel}
 **Date Generated:** ${new Date().toLocaleDateString()}
-**Institutional Platform:** Scholar Explorer Research OS (v0.5)
 
 ---
 
 ## 1. Committee Sign-Off Ledger
-${exportMembers.length > 0 ? exportMembers.map(m => `- **${m.name}** (${m.role}, ${m.institution}): \`[${m.status}]\``).join('\n') : '_No committee sign-offs recorded. (Sample DEMO entries shown in the app are excluded from this export.)_'}
+${committeeMembers.length > 0 ? committeeMembers.map(m => `- **${m.name}** (${m.role}, ${m.institution}): \`[${m.status}]\``).join('\n') : '_No committee sign-offs recorded._'}
 
 ---
 
 ## 2. Reviewer Logs & Methodological Sign-Offs
-${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n.role}) — ${n.date}\n> "${n.comment}"\n`).join('\n') : '_No reviewer notes recorded. (Sample DEMO entries shown in the app are excluded from this export.)_'}
+${reviewNotes.length > 0 ? reviewNotes.map(n => `### [${n.tag}] ${n.author} (${n.role}) — ${n.date}\n> "${n.comment}"\n`).join('\n') : '_No reviewer notes recorded._'}
 
 ---
 
@@ -639,14 +912,29 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
 
     return (
         <div id="researcher-workspace" className="space-y-6">
+            {/* Floating Note Toast Confirmation */}
+            {noteToast && (
+                <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 px-4 py-2.5 bg-slate-900 text-white text-xs font-semibold rounded-xl shadow-lg border border-slate-700">
+                    <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>{noteToast}</span>
+                    <button
+                        type="button"
+                        onClick={() => setActiveTab('notes')}
+                        className="ml-1 underline text-indigo-300 hover:text-white"
+                    >
+                        Open Notes
+                    </button>
+                </div>
+            )}
+
             {/* Top Workspace Header answering: What evidence supports my research? */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200/80">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200/80 min-h-[68px]">
                 <div className="space-y-1">
                     <div className="flex items-center gap-2.5">
                         <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
                             Research Workspace
                         </h1>
-                        <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                        <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-slate-100 text-slate-700 border border-slate-200 whitespace-nowrap">
                             {papers.length} {papers.length === 1 ? 'Selected Work' : 'Selected Works'}
                         </span>
                     </div>
@@ -656,17 +944,12 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                 </div>
 
                 {/* Primary Continue in Local Lab Action */}
-                <div className="flex flex-wrap items-center gap-2.5">
-                    {papers.length === 0 && (
-                        <span className="text-xs text-slate-500">
-                            Stage at least one paper to export.
-                        </span>
-                    )}
+                <div className="flex items-center gap-2.5 shrink-0">
                     <button
                         type="button"
                         onClick={onOpenSnapshotDialog}
                         disabled={papers.length === 0}
-                        className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg disabled:opacity-40 disabled:cursor-not-allowed transition-all shadow-xs ${
+                        className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg disabled:opacity-40 disabled:cursor-not-allowed transition-all shadow-xs whitespace-nowrap ${
                             isS3AOnline 
                                 ? 'bg-emerald-700 hover:bg-emerald-800 text-white' 
                                 : 'bg-slate-900 hover:bg-slate-800 text-white'
@@ -692,9 +975,9 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                 </div>
             </div>
 
-            {/* Navigation Tabs (Overview, Papers, Evidence, Notes, AI Assistant, Snapshots) */}
-            <div className="flex items-center justify-between gap-2 overflow-x-auto border-b border-slate-200/80 pb-px">
-                <nav className="flex items-center gap-1 sm:gap-1.5" role="tablist">
+            {/* Navigation Tabs (Overview, Papers, Analytics, Frequently Cited, Evidence, Notes, AI Assistant, Snapshots) */}
+            <div className="flex items-center justify-between gap-2 overflow-x-auto border-b border-slate-200/80 pb-px min-h-[38px]">
+                <nav className="flex items-center gap-1 sm:gap-1.5 shrink-0 whitespace-nowrap" role="tablist">
                     <button
                         type="button"
                         role="tab"
@@ -828,9 +1111,23 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                     </button>
                 </nav>
 
-                <div className="hidden lg:flex items-center gap-2 text-[11px] text-slate-400 font-normal pr-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    <span>Handoff: Local Lab Ready</span>
+                <div className="hidden lg:flex items-center gap-2 text-[11px] text-slate-500 font-normal pr-1 shrink-0 whitespace-nowrap">
+                    {papers.length === 0 ? (
+                        <>
+                            <span className="w-1.5 h-1.5 rounded-full bg-slate-300" />
+                            <span>S3A LRS Server: {isS3AOnline ? 'Online' : 'Offline'}</span>
+                        </>
+                    ) : isS3AOnline ? (
+                        <>
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                            <span className="text-emerald-700 font-medium">S3A LRS Server: Online</span>
+                        </>
+                    ) : (
+                        <>
+                            <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                            <span>S3A LRS Server: Offline (.s3a export)</span>
+                        </>
+                    )}
                 </div>
             </div>
 
@@ -839,20 +1136,84 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                 <div className="space-y-6">
                     {/* Research Question Anchor Card */}
                     <div className="p-5 sm:p-6 bg-white border border-slate-200/80 rounded-2xl shadow-2xs space-y-3">
-                        <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center justify-between gap-3 flex-wrap">
                             <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-                                Current Research Inquiry
+                                Research Question &amp; Review Scope
                             </span>
-                            <span className="text-xs font-semibold text-slate-700 bg-slate-100 px-2.5 py-0.5 rounded-full">
-                                {projectName}
-                            </span>
+                            <div className="flex items-center gap-2">
+                                <span className="text-xs font-semibold text-slate-700 bg-slate-100 px-2.5 py-0.5 rounded-full">
+                                    {reviewScopeLabel}
+                                </span>
+                                {!isEditingScope && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setDraftQuestion(researchQuestion);
+                                            setDraftScopeLabel(reviewScopeLabel);
+                                            setIsEditingScope(true);
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-md transition-colors"
+                                    >
+                                        <Edit3 className="w-3 h-3" />
+                                        <span>Edit Scope</span>
+                                    </button>
+                                )}
+                            </div>
                         </div>
-                        <h2 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight leading-snug">
-                            {searchQuery ? `"${searchQuery}"` : "General Literature Synthesis & Methodological Evaluation"}
-                        </h2>
-                        <p className="text-xs sm:text-sm text-slate-500 leading-relaxed max-w-3xl">
-                            This workspace collects and cross-analyzes candidate works answering your central research question. Review comparative methodologies, synthesize key findings, or continue your investigation locally.
-                        </p>
+
+                        {isEditingScope ? (
+                            <div className="space-y-3 pt-1">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                    <div className="sm:col-span-2">
+                                        <label className="text-[11px] font-medium text-slate-600 block mb-1">Research Question / Inquiry</label>
+                                        <input
+                                            type="text"
+                                            value={draftQuestion}
+                                            onChange={(e) => setDraftQuestion(e.target.value)}
+                                            placeholder="e.g. How do LLM-assisted literature reviews affect researcher synthesis quality?"
+                                            className="w-full text-xs px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-slate-500 text-slate-900"
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="text-[11px] font-medium text-slate-600 block mb-1">Review Scope Label</label>
+                                        <input
+                                            type="text"
+                                            value={draftScopeLabel}
+                                            onChange={(e) => setDraftScopeLabel(e.target.value)}
+                                            placeholder="e.g. Scoping Review"
+                                            className="w-full text-xs px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:border-slate-500 text-slate-900"
+                                        />
+                                    </div>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={handleSaveResearchScope}
+                                        className="px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors"
+                                    >
+                                        Save Scope
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setIsEditingScope(false)}
+                                        className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 rounded-lg transition-colors"
+                                    >
+                                        Cancel
+                                    </button>
+                                </div>
+                            </div>
+                        ) : (
+                            <>
+                                <h2 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight leading-snug">
+                                    {researchQuestion ? `"${researchQuestion}"` : 'Define your research question or review scope'}
+                                </h2>
+                                <p className="text-xs sm:text-sm text-slate-500 leading-relaxed max-w-3xl">
+                                    {papers.length > 0
+                                        ? `Synthesizing ${papers.length} staged ${papers.length === 1 ? 'work' : 'works'} against your review protocol, structured claims, and workspace notes.`
+                                        : 'Stage candidate papers from Search Results to populate your evidence matrix, structured claims, and bibliometric analytics.'}
+                                </p>
+                            </>
+                        )}
                     </div>
 
                     {/* Corpus Metrics Grid */}
@@ -1135,6 +1496,14 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                             <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-700 rounded border border-slate-200/60 uppercase tracking-tight">
                                                 {paper.enrichmentSource || 'Peer-Reviewed'}
                                             </span>
+                                            {paper.registryStatus === 'verified' && (
+                                                <span
+                                                    className="px-2 py-0.5 text-[10px] font-bold bg-emerald-50 text-emerald-700 rounded border border-emerald-200"
+                                                    title={`Verified via ${paper.registrySource || 'GCP Registry'}${paper.verifiedAt ? ` (${paper.verifiedAt})` : ''}`}
+                                                >
+                                                    ✓ Registry Verified
+                                                </span>
+                                            )}
                                             {paper.isOpenAccess && (
                                                 <span className="px-2 py-0.5 text-[10px] font-medium bg-emerald-50 text-emerald-700 rounded border border-emerald-200/60">
                                                     Open Access
@@ -1185,6 +1554,22 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                             View Details
                                         </button>
 
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const snippet = `> **${paper.title}** (${paper.authors || 'Unknown'}, ${paper.year || 'n.d.'})\n${paper.abstract ? paper.abstract.replace(/\s+/g, ' ').trim().slice(0, 280) + (paper.abstract.length > 280 ? '...' : '') : ''}`;
+                                                appendToNotesWithFeedback(snippet, paper.id, `paper-${paper.id}`);
+                                            }}
+                                            className={`px-2.5 py-1.5 text-xs font-medium rounded-lg transition-colors border ${
+                                                addedNoteKey === `paper-${paper.id}`
+                                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                    : 'text-indigo-700 hover:bg-indigo-50 border-indigo-200/80'
+                                            }`}
+                                            title="Add paper summary to active note"
+                                        >
+                                            {addedNoteKey === `paper-${paper.id}` ? '✓ Added to Notes' : '+ Add to Notes'}
+                                        </button>
+
                                         {onCitePaper && (
                                             <button
                                                 type="button"
@@ -1217,62 +1602,82 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
             {activeTab === 'evidence' && (
                 <div className="space-y-4">
                     {/* Sub-view switcher */}
-                    <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3">
-                        <button
-                            type="button"
-                            onClick={() => setEvidenceSubTab('matrix')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                                evidenceSubTab === 'matrix'
-                                    ? 'bg-slate-900 text-white font-semibold'
-                                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                            }`}
-                        >
-                            Comparative Matrix
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setEvidenceSubTab('claims')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                                evidenceSubTab === 'claims'
-                                    ? 'bg-slate-900 text-white font-semibold'
-                                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                            }`}
-                        >
-                            Abstract Sentences (preview) ({synthesizedClaims.length})
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setEvidenceSubTab('pdf_claims')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                                evidenceSubTab === 'pdf_claims'
-                                    ? 'bg-slate-900 text-white font-semibold'
-                                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                            }`}
-                        >
-                            PDF Extraction (not built yet)
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setEvidenceSubTab('collaboration')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                                evidenceSubTab === 'collaboration'
-                                    ? 'bg-slate-900 text-white font-semibold'
-                                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                            }`}
-                        >
-                            Committee Ledger & Audit
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setEvidenceSubTab('protocol')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                                evidenceSubTab === 'protocol'
-                                    ? 'bg-slate-900 text-white font-semibold'
-                                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                            }`}
-                        >
-                            Review Protocol & PRISMA
-                        </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setEvidenceSubTab('matrix')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                                    evidenceSubTab === 'matrix'
+                                        ? 'bg-slate-900 text-white font-semibold'
+                                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                                }`}
+                            >
+                                Comparative Matrix
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setEvidenceSubTab('claims')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                                    evidenceSubTab === 'claims'
+                                        ? 'bg-slate-900 text-white font-semibold'
+                                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                                }`}
+                            >
+                                Extracted Claims ({structuredClaims.length})
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setEvidenceSubTab('pdf_claims')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                                    evidenceSubTab === 'pdf_claims'
+                                        ? 'bg-slate-900 text-white font-semibold'
+                                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                                }`}
+                            >
+                                PDF Claim Extraction
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setEvidenceSubTab('protocol')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                                    evidenceSubTab === 'protocol'
+                                        ? 'bg-slate-900 text-white font-semibold'
+                                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                                }`}
+                            >
+                                Review Protocol &amp; PRISMA
+                            </button>
+                            {isCollaborationEnabled && (
+                                <button
+                                    type="button"
+                                    onClick={() => setEvidenceSubTab('collaboration')}
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                                        evidenceSubTab === 'collaboration'
+                                            ? 'bg-slate-900 text-white font-semibold'
+                                            : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                                    }`}
+                                >
+                                    Committee Ledger &amp; Audit
+                                </button>
+                            )}
+                        </div>
+
+                        <label className="inline-flex items-center gap-2 text-[11px] font-medium text-slate-600 cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-slate-50">
+                            <input
+                                type="checkbox"
+                                checked={isCollaborationEnabled}
+                                onChange={(e) => {
+                                    const next = e.target.checked;
+                                    setIsCollaborationEnabled(next);
+                                    if (!next && evidenceSubTab === 'collaboration') {
+                                        setEvidenceSubTab('matrix');
+                                    }
+                                }}
+                                className="rounded border-slate-300 text-slate-900 focus:ring-slate-500"
+                            />
+                            <span>Collaboration Ledger</span>
+                        </label>
                     </div>
 
                     {/* SUB-VIEW 1: COMPARATIVE MATRIX */}
@@ -1386,53 +1791,122 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                     {/* SUB-VIEW 2: EXTRACTED CLAIMS */}
                     {evidenceSubTab === 'claims' && (
                         <div className="space-y-4">
-                            <div className="p-4 bg-white border border-slate-200/80 rounded-xl space-y-1">
-                                <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                                    <FileCheck className="w-4 h-4 text-slate-700" />
-                                    Abstract sentences (preview, not claim extraction)
-                                </h3>
-                                <p className="text-xs text-slate-500">
-                                    One sentence per selected paper, copied from its abstract. These are not extracted or verified claims, they carry no category or confidence score, and no PDF text is read.
-                                </p>
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-white border border-slate-200/80 rounded-xl">
+                                <div className="space-y-1">
+                                    <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                                        <FileCheck className="w-4 h-4 text-indigo-600" />
+                                        Structured Claim Extraction
+                                    </h3>
+                                    <p className="text-xs text-slate-500">
+                                        AI-extracted Claim, Method, Finding, and Limitation grounded in staged paper abstracts, with explicit provenance badges.
+                                    </p>
+                                </div>
+                                {papers.length > 0 && (
+                                    <button
+                                        type="button"
+                                        onClick={handleExtractClaims}
+                                        disabled={isExtractingClaims}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 transition-colors shrink-0"
+                                    >
+                                        <RefreshCw className={`w-3.5 h-3.5 ${isExtractingClaims ? 'animate-spin' : ''}`} />
+                                        <span>{isExtractingClaims ? 'Extracting...' : 'Re-extract Claims'}</span>
+                                    </button>
+                                )}
                             </div>
 
-                            {synthesizedClaims.length === 0 ? (
+                            {papers.length === 0 ? (
                                 <div className="text-center py-12 bg-white border border-slate-200 rounded-xl text-xs text-slate-500">
-                                    No abstract sentences to preview yet. Add articles to your workspace.
+                                    Stage papers in your workspace to extract structured claims, methods, findings, and limitations.
+                                </div>
+                            ) : isExtractingClaims ? (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    {[1, 2].map(i => (
+                                        <div key={i} className="p-5 bg-white border border-slate-200 rounded-xl animate-pulse space-y-3">
+                                            <div className="h-4 bg-slate-100 rounded w-1/3" />
+                                            <div className="h-4 bg-slate-100 rounded w-full" />
+                                            <div className="h-3 bg-slate-100 rounded w-5/6" />
+                                            <div className="h-3 bg-slate-100 rounded w-4/6" />
+                                        </div>
+                                    ))}
+                                </div>
+                            ) : claimsError ? (
+                                <div className="p-5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between gap-4">
+                                    <div className="text-xs text-rose-800">
+                                        <span className="font-semibold">Extraction failed: </span>{claimsError}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={handleExtractClaims}
+                                        className="px-3 py-1.5 text-xs font-semibold bg-white text-rose-800 border border-rose-300 rounded-lg hover:bg-rose-100 shrink-0"
+                                    >
+                                        Retry
+                                    </button>
+                                </div>
+                            ) : structuredClaims.length === 0 ? (
+                                <div className="text-center py-12 bg-white border border-slate-200 rounded-xl space-y-3">
+                                    <p className="text-xs text-slate-500">No structured claims extracted yet for the current staged papers.</p>
+                                    <button
+                                        type="button"
+                                        onClick={handleExtractClaims}
+                                        className="px-3.5 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800"
+                                    >
+                                        Extract Structured Claims
+                                    </button>
                                 </div>
                             ) : (
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    {synthesizedClaims.map((item) => (
+                                    {structuredClaims.map((item) => (
                                         <div 
                                             key={item.id}
                                             className="p-5 bg-white border border-slate-200/80 rounded-xl space-y-3 hover:border-slate-300 transition-all shadow-2xs flex flex-col justify-between"
                                         >
-                                            <div className="space-y-2">
-                                                <div className="flex items-center justify-between gap-2">
-                                                    <span className="px-2 py-0.5 text-[10px] font-medium rounded bg-slate-100 text-slate-600 border border-slate-200">
-                                                        Abstract sentence (not verified)
+                                            <div className="space-y-2.5">
+                                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                    <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border ${
+                                                        item.provenance === 'Full-text PDF'
+                                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                            : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                                    }`}>
+                                                        {item.provenance}
                                                     </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            const snippet = `### Claim (${item.paper.year || 'n.d.'}): ${item.paper.title.trim()}\n- **Claim:** ${item.claim.trim()}\n- **Method:** ${item.method.trim()}\n- **Finding:** ${item.finding.trim()}\n- **Limitation:** ${item.limitation.trim()}\n- **Provenance:** ${item.provenance}`;
+                                                            appendToNotesWithFeedback(snippet, item.paper.id, item.id);
+                                                        }}
+                                                        className={`text-xs font-semibold transition-colors ${
+                                                            addedNoteKey === item.id ? 'text-emerald-700' : 'text-indigo-600 hover:text-indigo-900'
+                                                        }`}
+                                                    >
+                                                        {addedNoteKey === item.id ? '✓ Added to Notes' : '+ Add to Notes'}
+                                                    </button>
                                                 </div>
 
-                                                <p className="text-xs font-semibold text-slate-900 leading-snug">
-                                                    "{item.claim}"
-                                                </p>
-
-                                                {item.supportingContext && (
-                                                    <p className="text-[11px] text-slate-500 leading-relaxed">
-                                                        {item.supportingContext}
+                                                <div className="space-y-1.5 text-xs">
+                                                    <p className="font-semibold text-slate-900 leading-snug">
+                                                        {item.claim}
                                                     </p>
-                                                )}
+                                                    <p className="text-slate-600">
+                                                        <span className="font-semibold text-slate-700">Method: </span>{item.method}
+                                                    </p>
+                                                    <p className="text-slate-600">
+                                                        <span className="font-semibold text-slate-700">Finding: </span>{item.finding}
+                                                    </p>
+                                                    <p className="text-slate-500">
+                                                        <span className="font-semibold text-slate-700">Limitation: </span>{item.limitation}
+                                                    </p>
+                                                </div>
                                             </div>
 
                                             <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-                                                <span className="text-[11px] text-slate-400 truncate max-w-[200px]">
+                                                <span className="text-[11px] text-slate-400 truncate max-w-[220px]" title={item.paper.title}>
                                                     Source: {item.paper.title}
                                                 </span>
                                                 <button
                                                     type="button"
                                                     onClick={() => onSelectPaper(item.paper)}
-                                                    className="text-slate-700 hover:text-slate-900 font-medium inline-flex items-center gap-1"
+                                                    className="text-slate-700 hover:text-slate-900 font-medium inline-flex items-center gap-1 shrink-0"
                                                 >
                                                     <span>View Paper</span>
                                                     <ArrowRight className="w-3 h-3" />
@@ -1451,10 +1925,10 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                             <div className="p-4 bg-white border border-slate-200/80 rounded-xl space-y-1">
                                 <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                                     <FileText className="w-4 h-4 text-slate-700" />
-                                    Systematic Review Protocol & Eligibility Standard
+                                    Systematic Review Protocol &amp; PRISMA Flow
                                 </h3>
                                 <p className="text-xs text-slate-500">
-                                    Transparent audit documentation tracking your query logic, inclusion/exclusion criteria, and PRISMA screening flow.
+                                    Editable inclusion/exclusion criteria and live screening counts derived from your current session.
                                 </p>
                             </div>
 
@@ -1462,64 +1936,136 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                 <div className="p-5 bg-white border border-slate-200/80 rounded-xl space-y-3">
                                     <h4 className="text-xs font-semibold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
                                         <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                        Inclusion Criteria
+                                        Inclusion Criteria ({inclusionCriteria.length})
                                     </h4>
                                     <ul className="space-y-2">
                                         {inclusionCriteria.map((c, i) => (
-                                            <li key={i} className="text-xs text-slate-600 flex items-start gap-2">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5 shrink-0" />
-                                                <span>{c}</span>
+                                            <li key={i} className="text-xs text-slate-700 flex items-start justify-between gap-2 group">
+                                                <div className="flex items-start gap-2">
+                                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5 shrink-0" />
+                                                    <span>{c}</span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setInclusionCriteria(prev => prev.filter((_, idx) => idx !== i))}
+                                                    className="text-slate-400 hover:text-rose-600 opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
+                                                    aria-label="Remove inclusion criterion"
+                                                >
+                                                    <X className="w-3.5 h-3.5" />
+                                                </button>
                                             </li>
                                         ))}
                                     </ul>
+                                    <form
+                                        onSubmit={(e) => {
+                                            e.preventDefault();
+                                            if (!newInclusionInput.trim()) return;
+                                            setInclusionCriteria(prev => [...prev, newInclusionInput.trim()]);
+                                            setNewInclusionInput('');
+                                        }}
+                                        className="flex items-center gap-2 pt-2 border-t border-slate-100"
+                                    >
+                                        <input
+                                            type="text"
+                                            value={newInclusionInput}
+                                            onChange={(e) => setNewInclusionInput(e.target.value)}
+                                            placeholder="Add inclusion criterion..."
+                                            className="flex-1 text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400"
+                                        />
+                                        <button
+                                            type="submit"
+                                            disabled={!newInclusionInput.trim()}
+                                            className="px-2.5 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40"
+                                        >
+                                            Add
+                                        </button>
+                                    </form>
                                 </div>
 
                                 <div className="p-5 bg-white border border-slate-200/80 rounded-xl space-y-3">
                                     <h4 className="text-xs font-semibold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
                                         <ShieldCheck className="w-3.5 h-3.5 text-slate-500" />
-                                        Exclusion Criteria
+                                        Exclusion Criteria ({exclusionCriteria.length})
                                     </h4>
                                     <ul className="space-y-2">
                                         {exclusionCriteria.map((c, i) => (
-                                            <li key={i} className="text-xs text-slate-600 flex items-start gap-2">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-rose-400 mt-1.5 shrink-0" />
-                                                <span>{c}</span>
+                                            <li key={i} className="text-xs text-slate-700 flex items-start justify-between gap-2 group">
+                                                <div className="flex items-start gap-2">
+                                                    <span className="w-1.5 h-1.5 rounded-full bg-rose-400 mt-1.5 shrink-0" />
+                                                    <span>{c}</span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setExclusionCriteria(prev => prev.filter((_, idx) => idx !== i))}
+                                                    className="text-slate-400 hover:text-rose-600 opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
+                                                    aria-label="Remove exclusion criterion"
+                                                >
+                                                    <X className="w-3.5 h-3.5" />
+                                                </button>
                                             </li>
                                         ))}
                                     </ul>
+                                    <form
+                                        onSubmit={(e) => {
+                                            e.preventDefault();
+                                            if (!newExclusionInput.trim()) return;
+                                            setExclusionCriteria(prev => [...prev, newExclusionInput.trim()]);
+                                            setNewExclusionInput('');
+                                        }}
+                                        className="flex items-center gap-2 pt-2 border-t border-slate-100"
+                                    >
+                                        <input
+                                            type="text"
+                                            value={newExclusionInput}
+                                            onChange={(e) => setNewExclusionInput(e.target.value)}
+                                            placeholder="Add exclusion criterion..."
+                                            className="flex-1 text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400"
+                                        />
+                                        <button
+                                            type="submit"
+                                            disabled={!newExclusionInput.trim()}
+                                            className="px-2.5 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40"
+                                        >
+                                            Add
+                                        </button>
+                                    </form>
                                 </div>
                             </div>
 
                             <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
-                                <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">
-                                    Screening Flow Metrics
-                                </span>
-                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                                        Live PRISMA Screening Flow Metrics
+                                    </span>
+                                    <span className="text-[11px] text-slate-500 truncate max-w-sm">
+                                        Query: {researchQuestion || searchQuery || 'No active search query'}
+                                    </span>
+                                </div>
+                                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
-                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Active Inquiry</span>
-                                        <p className="text-xs font-semibold text-slate-800 truncate mt-0.5">
-                                            {searchQuery || 'General Topic Search'}
-                                        </p>
+                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Records Identified</span>
+                                        <p className="text-lg font-bold text-slate-900 mt-0.5">{prismaMetrics.identified}</p>
+                                        <span className="text-[10px] text-slate-500">From search results</span>
                                     </div>
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
-                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Index Coverage</span>
-                                        <p className="text-xs font-semibold text-slate-800 truncate mt-0.5" title={corpusMetrics.indexedSources.join(', ')}>
-                                            {corpusMetrics.indexedSources.length > 0
-                                                ? `${corpusMetrics.indexedSources.length} ${corpusMetrics.indexedSources.length === 1 ? 'Index' : 'Indices'} (${corpusMetrics.indexedSources.slice(0, 2).join(', ')})`
-                                                : `0 Indices (${activeSearchSources.length} configured)`}
-                                        </p>
+                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Deduplicated</span>
+                                        <p className="text-lg font-bold text-slate-900 mt-0.5">{prismaMetrics.deduplicated}</p>
+                                        <span className="text-[10px] text-slate-500">Unique DOI / Title</span>
                                     </div>
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
-                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Selected Literature</span>
-                                        <p className="text-xs font-semibold text-slate-800 mt-0.5">
-                                            {papers.length} Works
-                                        </p>
+                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Screened</span>
+                                        <p className="text-lg font-bold text-slate-900 mt-0.5">{prismaMetrics.screened}</p>
+                                        <span className="text-[10px] text-slate-500">Title &amp; abstract</span>
                                     </div>
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
-                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Snapshot Status</span>
-                                        <p className="text-xs font-semibold text-emerald-700 mt-0.5">
-                                            Ready for Local Lab
-                                        </p>
+                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Staged / Included</span>
+                                        <p className="text-lg font-bold text-emerald-700 mt-0.5">{prismaMetrics.included}</p>
+                                        <span className="text-[10px] text-slate-500">In workspace</span>
+                                    </div>
+                                    <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
+                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Excluded</span>
+                                        <p className="text-lg font-bold text-slate-700 mt-0.5">{prismaMetrics.excluded}</p>
+                                        <span className="text-[10px] text-slate-500">Not staged</span>
                                     </div>
                                 </div>
                             </div>
@@ -1533,35 +2079,45 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                 <div className="space-y-1">
                                     <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                                         <BookOpen className="w-4 h-4 text-indigo-600" />
-                                        PDF extraction is not built yet (abstract sentences, preview only)
+                                        Full-Text PDF Claim Extraction
                                     </h3>
                                     <p className="text-xs text-slate-500">
-                                        This view does not read the PDF. It lists sentences from the paper's abstract only, with no section numbers or page references.
+                                        PDF-only extraction is disabled until a full-text PDF is attached and parsed in your Local Lab. Use Extracted Claims for abstract-derived synthesis.
                                     </p>
                                 </div>
-                                {activePdfPaper && (activePdfPaper.pdfURL || activePdfPaper.openAccessPdfUrl || activePdfPaper.sourceURL) && (
-                                    <a
-                                        href={activePdfPaper.pdfURL || activePdfPaper.openAccessPdfUrl || activePdfPaper.sourceURL}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200 transition-colors shrink-0"
+                                <div className="flex items-center gap-2 shrink-0">
+                                    <button
+                                        type="button"
+                                        onClick={() => setEvidenceSubTab('claims')}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg border border-slate-200 transition-colors"
                                     >
-                                        <span>Open Source Document</span>
-                                        <ArrowUpRight className="w-3.5 h-3.5" />
-                                    </a>
-                                )}
+                                        <span>Use Abstract-Derived Claims</span>
+                                        <ArrowRight className="w-3.5 h-3.5" />
+                                    </button>
+                                    {activePdfPaper && (activePdfPaper.pdfURL || activePdfPaper.openAccessPdfUrl || activePdfPaper.sourceURL) && (
+                                        <a
+                                            href={activePdfPaper.pdfURL || activePdfPaper.openAccessPdfUrl || activePdfPaper.sourceURL}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200 transition-colors"
+                                        >
+                                            <span>Open Source PDF</span>
+                                            <ArrowUpRight className="w-3.5 h-3.5" />
+                                        </a>
+                                    )}
+                                </div>
                             </div>
 
                             {papers.length === 0 ? (
                                 <div className="text-center py-12 bg-white border border-slate-200 rounded-xl text-xs text-slate-500">
-                                    Add papers to your workspace to extract structured section claims.
+                                    Stage papers in your workspace to inspect PDF availability.
                                 </div>
                             ) : (
                                 <div className="space-y-4">
-                                    {/* Paper Selector */}
                                     <div className="flex items-center gap-2 overflow-x-auto pb-1">
                                         {papers.map((p) => {
                                             const isSelected = p.id === (activePdfPaper?.id || papers[0].id);
+                                            const hasPdfLink = Boolean(p.pdfURL || p.openAccessPdfUrl);
                                             return (
                                                 <button
                                                     key={p.id}
@@ -1576,124 +2132,153 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                                 >
                                                     <span className="block font-semibold truncate">{p.title}</span>
                                                     <span className={`text-[10px] block ${isSelected ? 'text-slate-300' : 'text-slate-400'}`}>
-                                                        {typeof p.authors === 'string' && p.authors ? p.authors.split(',')[0] : (p.authorList?.[0]?.name || 'Author')} ({p.year || 'n.d.'})
+                                                        {hasPdfLink ? 'PDF link available (unparsed)' : 'No PDF attached'}
                                                     </span>
                                                 </button>
                                             );
                                         })}
                                     </div>
 
-                                    {/* Abstract sentences (preview). Not PDF extraction: no section tags, no generated text. */}
-                                    {activePdfPaper && (() => {
-                                        const pdfAuthor = typeof activePdfPaper.authors === 'string' && activePdfPaper.authors ? activePdfPaper.authors.split(',')[0].trim() : (activePdfPaper.authorList?.[0]?.name || 'Author');
-                                        const abstractSentences = (activePdfPaper.abstract || '')
-                                            .split(/(?<=[.!?])\s+/)
-                                            .map(s => s.trim())
-                                            .filter(s => s.length > 25)
-                                            .slice(0, 8);
-                                        if (abstractSentences.length === 0) {
-                                            return (
-                                                <div className="text-center py-8 bg-white border border-slate-200 rounded-xl text-xs text-slate-500">
-                                                    No abstract is available for this paper, so there is nothing to preview.
-                                                </div>
-                                            );
-                                        }
-                                        return (
-                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                            {abstractSentences.map((sentence, si) => (
-                                                <div key={si} className="p-4 bg-white border border-slate-200/80 rounded-xl space-y-2">
-                                                    <div className="flex items-center justify-between gap-2">
-                                                        <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-100 text-slate-700 uppercase tracking-wider">
-                                                            Abstract sentence {si + 1}
-                                                        </span>
-                                                        <span className="text-[11px] font-mono text-slate-400">preview, not PDF</span>
-                                                    </div>
-                                                    <p className="text-xs text-slate-700 leading-relaxed font-serif">
-                                                        "{sentence}"
-                                                    </p>
-                                                    <div className="pt-2 flex items-center justify-between border-t border-slate-100">
-                                                        <span className="text-[10px] text-slate-400 font-mono">
-                                                            [{pdfAuthor}, {activePdfPaper.year || 'n.d.'}, abstract]
-                                                        </span>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                const tag = `\n\n> "${sentence}" [${pdfAuthor}, ${activePdfPaper.year || 'n.d.'}, abstract]`;
-                                                                notesEditedRef.current = true;
-                                                                setResearchNotes(prev => prev + tag);
-                                                            }}
-                                                            className="text-xs text-indigo-600 hover:text-indigo-900 font-semibold"
-                                                        >
-                                                            + Add to Notes
-                                                        </button>
-                                                    </div>
-                                                </div>
-                                            ))}
+                                    {activePdfPaper && (
+                                        <div className="p-6 bg-slate-50 border border-dashed border-slate-300 rounded-xl text-center space-y-3">
+                                            <FileText className="w-8 h-8 text-slate-400 mx-auto" />
+                                            <div className="space-y-1 max-w-lg mx-auto">
+                                                <h4 className="text-sm font-semibold text-slate-800">
+                                                    {activePdfPaper.pdfURL || activePdfPaper.openAccessPdfUrl
+                                                        ? 'PDF Full-Text Not Yet Parsed'
+                                                        : 'No PDF Attached to This Paper'}
+                                                </h4>
+                                                <p className="text-xs text-slate-500 leading-relaxed">
+                                                    {activePdfPaper.pdfURL || activePdfPaper.openAccessPdfUrl
+                                                        ? 'A remote PDF URL is linked, but full-text PDF parsing is disabled in browser-only mode. Open the PDF directly or extract structured claims from the abstract.'
+                                                        : 'This record does not include an attached or open-access PDF. Switch to Extracted Claims to synthesize structured Claim, Method, Finding, and Limitation from its abstract.'}
+                                                </p>
+                                            </div>
+                                            <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
+                                                <button
+                                                    type="button"
+                                                    disabled
+                                                    className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-200 text-slate-500 cursor-not-allowed"
+                                                    title="Attach and parse a PDF in Local Lab to enable full-text extraction"
+                                                >
+                                                    Extract PDF Claims (Requires Parsed PDF)
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEvidenceSubTab('claims')}
+                                                    className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                                                >
+                                                    Go to Extracted Claims
+                                                </button>
+                                            </div>
                                         </div>
-                                        );
-                                    })()}
+                                    )}
                                 </div>
                             )}
                         </div>
                     )}
 
                     {/* SUB-VIEW 5: MULTI-RESEARCHER COLLABORATION & COMMITTEE LEDGER */}
-                    {evidenceSubTab === 'collaboration' && (
+                    {evidenceSubTab === 'collaboration' && isCollaborationEnabled && (
                         <div className="space-y-4">
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-white border border-slate-200/80 rounded-xl">
                                 <div className="space-y-1">
                                     <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                                         <Users className="w-4 h-4 text-slate-700" />
-                                        Dissertation Committee & Multi-Researcher Sign-Off Ledger
+                                        Committee &amp; Co-Reviewer Sign-Off Ledger
                                     </h3>
                                     <p className="text-xs text-slate-500">
-                                        Record thesis advisor reviews, methodologist sign-offs, and defense compliance logs.
+                                        Record real co-reviewer sign-offs, methodology audit feedback, and review decisions.
                                     </p>
                                 </div>
                                 <button
                                     type="button"
                                     onClick={handleExportCommitteeReport}
-                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors shrink-0"
+                                    disabled={committeeMembers.length === 0 && reviewNotes.length === 0}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 rounded-lg border border-slate-200 transition-colors shrink-0"
                                 >
                                     <FileDown className="w-3.5 h-3.5 text-slate-600" />
-                                    <span>Export Committee Dossier (.md)</span>
+                                    <span>Export Dossier (.md)</span>
                                 </button>
                             </div>
 
-                            <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                                DEMO DATA: the committee members, sign-off statuses and the two earlier reviewer notes below are sample placeholders, not real sign-offs. They are excluded from the exported dossier and from traces. Only notes you record yourself are exported.
-                            </p>
-
-                            {/* Committee Members Table */}
+                            {/* Committee Members Table + Add Form */}
                             <div className="border border-slate-200/80 rounded-xl overflow-hidden bg-white shadow-2xs">
                                 <div className="p-3.5 bg-slate-50 border-b border-slate-200 font-semibold text-xs text-slate-700 flex items-center gap-2">
                                     <Award className="w-4 h-4 text-indigo-600" />
-                                    <span>Academic Review Board & Sign-Off Status</span>
+                                    <span>Reviewers &amp; Sign-Off Status ({committeeMembers.length})</span>
                                 </div>
-                                <div className="divide-y divide-slate-100">
-                                    {committeeMembers.map((member) => (
-                                        <div key={member.id} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/50">
-                                            <div>
-                                                <span className="text-xs font-semibold text-slate-900">{member.name}</span>
-                                                <span className="text-slate-400 text-xs mx-1.5">•</span>
-                                                <span className="text-xs text-slate-500">{member.role}</span>
-                                                <span className="text-slate-400 text-xs mx-1.5">•</span>
-                                                <span className="text-[11px] text-slate-400">{member.institution}</span>
-                                                {member.isDemo && (
-                                                    <span className="ml-2 px-1.5 py-0.5 text-[9px] font-bold rounded bg-amber-100 text-amber-800 border border-amber-300 uppercase tracking-wider">DEMO</span>
-                                                )}
+                                {committeeMembers.length === 0 ? (
+                                    <div className="p-6 text-center text-xs text-slate-500">
+                                        No reviewers added yet. Add a co-reviewer or advisor below to track sign-offs.
+                                    </div>
+                                ) : (
+                                    <div className="divide-y divide-slate-100">
+                                        {committeeMembers.map((member) => (
+                                            <div key={member.id} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/50">
+                                                <div>
+                                                    <span className="text-xs font-semibold text-slate-900">{member.name}</span>
+                                                    <span className="text-slate-400 text-xs mx-1.5">•</span>
+                                                    <span className="text-xs text-slate-500">{member.role}</span>
+                                                    <span className="text-slate-400 text-xs mx-1.5">•</span>
+                                                    <span className="text-[11px] text-slate-400">{member.institution}</span>
+                                                </div>
+                                                <div className="flex items-center gap-2">
+                                                    <select
+                                                        value={member.status}
+                                                        onChange={(e) => {
+                                                            const nextStatus = e.target.value as 'Approved' | 'Review In Progress' | 'Pending Signoff';
+                                                            setCommitteeMembers(prev => prev.map(m => m.id === member.id ? { ...m, status: nextStatus } : m));
+                                                        }}
+                                                        className="text-[11px] font-semibold px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-700"
+                                                    >
+                                                        <option value="Pending Signoff">Pending Signoff</option>
+                                                        <option value="Review In Progress">Review In Progress</option>
+                                                        <option value="Approved">Approved</option>
+                                                    </select>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setCommitteeMembers(prev => prev.filter(m => m.id !== member.id))}
+                                                        className="text-slate-400 hover:text-rose-600 p-1"
+                                                        aria-label={`Remove ${member.name}`}
+                                                    >
+                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                    </button>
+                                                </div>
                                             </div>
-                                            <div className="flex items-center gap-2">
-                                                <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
-                                                    member.status === 'Approved' 
-                                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                                        : 'bg-amber-50 text-amber-700 border-amber-200'
-                                                }`}>
-                                                    {member.status}
-                                                </span>
-                                            </div>
-                                        </div>
-                                    ))}
+                                        ))}
+                                    </div>
+                                )}
+                                <div className="p-3.5 bg-slate-50/60 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-4 gap-2">
+                                    <input
+                                        type="text"
+                                        value={newMemberName}
+                                        onChange={(e) => setNewMemberName(e.target.value)}
+                                        placeholder="Reviewer name"
+                                        className="text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={newMemberRole}
+                                        onChange={(e) => setNewMemberRole(e.target.value)}
+                                        placeholder="Role (e.g. Advisor)"
+                                        className="text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={newMemberInstitution}
+                                        onChange={(e) => setNewMemberInstitution(e.target.value)}
+                                        placeholder="Institution"
+                                        className="text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={handleAddCommitteeMember}
+                                        disabled={!newMemberName.trim()}
+                                        className="px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40"
+                                    >
+                                        + Add Reviewer
+                                    </button>
                                 </div>
                             </div>
 
@@ -1754,55 +2339,76 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                             {/* Review Logs */}
                             <div className="space-y-2.5">
                                 <h4 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
-                                    Audit Trail & Reviewer Notes ({reviewNotes.length})
+                                    Audit Trail &amp; Reviewer Notes ({reviewNotes.length})
                                 </h4>
-                                {reviewNotes.map((note) => (
-                                    <div key={note.id} className="p-3.5 bg-white border border-slate-200/80 rounded-xl space-y-1.5">
-                                        <div className="flex items-center justify-between text-xs">
-                                            <div className="flex items-center gap-2">
-                                                <span className="font-semibold text-slate-900">{note.author}</span>
-                                                {note.isDemo && (
-                                                    <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-amber-100 text-amber-800 border border-amber-300 uppercase tracking-wider">DEMO</span>
-                                                )}
-                                                <span className="text-[10px] px-2 py-0.5 bg-slate-100 text-slate-700 rounded font-medium">
-                                                    {note.tag}
-                                                </span>
-                                            </div>
-                                            <span className="text-[11px] font-mono text-slate-400">{note.date}</span>
-                                        </div>
-                                        <p className="text-xs text-slate-600 leading-relaxed font-serif">
-                                            "{note.comment}"
-                                        </p>
+                                {reviewNotes.length === 0 ? (
+                                    <div className="p-6 bg-white border border-dashed border-slate-300 rounded-xl text-center text-xs text-slate-500">
+                                        No review notes recorded yet.
                                     </div>
-                                ))}
+                                ) : (
+                                    reviewNotes.map((note) => (
+                                        <div key={note.id} className="p-3.5 bg-white border border-slate-200/80 rounded-xl space-y-1.5">
+                                            <div className="flex items-center justify-between text-xs">
+                                                <div className="flex items-center gap-2">
+                                                    <span className="font-semibold text-slate-900">{note.author}</span>
+                                                    <span className="text-[10px] px-2 py-0.5 bg-slate-100 text-slate-700 rounded font-medium">
+                                                        {note.tag}
+                                                    </span>
+                                                </div>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-[11px] font-mono text-slate-400">{note.date}</span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setReviewNotes(prev => prev.filter(n => n.id !== note.id))}
+                                                        className="text-slate-400 hover:text-rose-600"
+                                                        aria-label="Delete review note"
+                                                    >
+                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <p className="text-xs text-slate-600 leading-relaxed font-serif">
+                                                "{note.comment}"
+                                            </p>
+                                        </div>
+                                    ))
+                                )}
                             </div>
                         </div>
                     )}
                 </div>
             )}
 
-            {/* TAB 4: NOTES */}
-            {activeTab === 'notes' && (
+            {/* TAB 4: NOTES (Multi-Note Workspace) */}
+            {activeTab === 'notes' && activeNote && (
                 <div className="space-y-4">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-white border border-slate-200/80 rounded-xl">
                         <div className="space-y-1">
                             <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                                 <PenTool className="w-4 h-4 text-slate-700" />
-                                Research Synthesis Notes & Literature Review Scratchpad
+                                Multi-Note Research Workspace ({notesList.length})
                             </h3>
                             <p className="text-xs text-slate-500">
-                                Maintain qualitative observations, thesis arguments, and chapter annotations alongside your evidence.
+                                Create, tag, and link synthesis notes directly to staged papers in your workspace.
                             </p>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={handleCreateNote}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>New Note</span>
+                            </button>
                             <button
                                 type="button"
                                 onClick={handleCopyNotes}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors"
                             >
                                 {notesCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
-                                <span>{notesCopied ? 'Copied' : 'Copy Notes'}</span>
+                                <span>{notesCopied ? 'Copied' : 'Copy'}</span>
                             </button>
                             <NoteSaveStatus
                                 state={noteSaveState}
@@ -1816,20 +2422,175 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors"
                             >
                                 <FileDown className="w-3.5 h-3.5 text-slate-500" />
-                                <span>Download .md</span>
+                                <span>Export .md</span>
                             </button>
                         </div>
                     </div>
 
-                    <div className="bg-white border border-slate-200/80 rounded-xl p-4 shadow-2xs">
-                        <textarea
-                            value={researchNotes}
-                            onChange={(e) => { notesEditedRef.current = true; setResearchNotes(e.target.value); }}
-                            onBlur={() => handleSaveResearchNotes(false)}
-                            rows={16}
-                            className="w-full font-mono text-xs leading-relaxed text-slate-800 bg-slate-50/50 p-4 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400 focus:bg-white transition-all resize-y"
-                            placeholder="Type or paste your research notes, dissertation arguments, and chapter syntheses here..."
-                        />
+                    <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
+                        {/* Notes List Sidebar */}
+                        <div className="lg:col-span-1 bg-white border border-slate-200/80 rounded-xl p-3 space-y-2.5 h-fit">
+                            <input
+                                type="text"
+                                value={notesFilter}
+                                onChange={(e) => setNotesFilter(e.target.value)}
+                                placeholder="Filter notes or tags..."
+                                className="w-full text-xs px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400"
+                            />
+                            <div className="space-y-1.5 max-h-[420px] overflow-y-auto">
+                                {notesList
+                                    .filter(n => {
+                                        if (!notesFilter.trim()) return true;
+                                        const q = notesFilter.toLowerCase();
+                                        return n.title.toLowerCase().includes(q)
+                                            || n.tags.some(t => t.toLowerCase().includes(q));
+                                    })
+                                    .map(note => {
+                                        const isActive = note.id === activeNote.id;
+                                        return (
+                                            <div
+                                                key={note.id}
+                                                onClick={() => setActiveNoteId(note.id)}
+                                                className={`p-2.5 rounded-lg border cursor-pointer transition-all group ${
+                                                    isActive
+                                                        ? 'bg-slate-900 text-white border-slate-900'
+                                                        : 'bg-slate-50/70 text-slate-800 border-slate-200/70 hover:bg-slate-100'
+                                                }`}
+                                            >
+                                                <div className="flex items-start justify-between gap-2">
+                                                    <p className="text-xs font-semibold truncate">{note.title || 'Untitled Note'}</p>
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            handleDeleteNote(note.id);
+                                                        }}
+                                                        className={`p-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity ${
+                                                            isActive ? 'text-slate-300 hover:text-white' : 'text-slate-400 hover:text-rose-600'
+                                                        }`}
+                                                        aria-label={`Delete ${note.title}`}
+                                                    >
+                                                        <Trash2 className="w-3 h-3" />
+                                                    </button>
+                                                </div>
+                                                <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                                                    <span className={`text-[10px] ${isActive ? 'text-slate-300' : 'text-slate-400'}`}>
+                                                        {note.linkedPaperIds.length} linked
+                                                    </span>
+                                                    {note.tags.slice(0, 2).map(t => (
+                                                        <span
+                                                            key={t}
+                                                            className={`text-[9px] px-1.5 py-0.2 rounded ${
+                                                                isActive ? 'bg-slate-700 text-slate-200' : 'bg-white border border-slate-200 text-slate-600'
+                                                            }`}
+                                                        >
+                                                            {t}
+                                                        </span>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                            </div>
+                        </div>
+
+                        {/* Active Note Editor */}
+                        <div className="lg:col-span-3 bg-white border border-slate-200/80 rounded-xl p-4 shadow-2xs space-y-3">
+                            <input
+                                type="text"
+                                value={activeNote.title}
+                                onChange={(e) => updateActiveNote({ title: e.target.value })}
+                                placeholder="Note title..."
+                                className="w-full text-sm font-bold text-slate-900 px-3 py-2 bg-slate-50/70 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400 focus:bg-white"
+                            />
+
+                            {/* Tags Row */}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                <Tag className="w-3.5 h-3.5 text-slate-400 mr-0.5" />
+                                {activeNote.tags.map(tag => (
+                                    <span
+                                        key={tag}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-full"
+                                    >
+                                        <span>{tag}</span>
+                                        <button
+                                            type="button"
+                                            onClick={() => updateActiveNote({ tags: activeNote.tags.filter(t => t !== tag) })}
+                                            className="hover:text-indigo-950"
+                                            aria-label={`Remove tag ${tag}`}
+                                        >
+                                            <X className="w-3 h-3" />
+                                        </button>
+                                    </span>
+                                ))}
+                                <form
+                                    onSubmit={(e) => {
+                                        e.preventDefault();
+                                        const t = newTagInput.trim();
+                                        if (!t || activeNote.tags.includes(t)) return;
+                                        updateActiveNote({ tags: [...activeNote.tags, t] });
+                                        setNewTagInput('');
+                                    }}
+                                    className="inline-flex items-center gap-1"
+                                >
+                                    <input
+                                        type="text"
+                                        value={newTagInput}
+                                        onChange={(e) => setNewTagInput(e.target.value)}
+                                        placeholder="+ Add tag"
+                                        className="text-[11px] px-2 py-0.5 w-24 border border-dashed border-slate-300 rounded-full focus:outline-none focus:border-slate-500"
+                                    />
+                                </form>
+                            </div>
+
+                            {/* Linked Staged Papers */}
+                            {papers.length > 0 && (
+                                <div className="p-2.5 bg-slate-50/70 border border-slate-200/70 rounded-lg space-y-1.5">
+                                    <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                                        <Link2 className="w-3 h-3" />
+                                        <span>Link Staged Papers ({activeNote.linkedPaperIds.length} linked)</span>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                                        {papers.map(p => {
+                                            const isLinked = activeNote.linkedPaperIds.includes(p.id);
+                                            return (
+                                                <button
+                                                    key={p.id}
+                                                    type="button"
+                                                    onClick={() => {
+                                                        const nextIds = isLinked
+                                                            ? activeNote.linkedPaperIds.filter(id => id !== p.id)
+                                                            : [...activeNote.linkedPaperIds, p.id];
+                                                        updateActiveNote({ linkedPaperIds: nextIds });
+                                                    }}
+                                                    className={`text-[11px] px-2 py-0.5 rounded-md border truncate max-w-[240px] transition-colors ${
+                                                        isLinked
+                                                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300 font-semibold'
+                                                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                                    }`}
+                                                    title={p.title}
+                                                >
+                                                    {isLinked ? '✓ ' : '+ '}
+                                                    {p.title}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+
+                            <textarea
+                                value={activeNote.content}
+                                onChange={(e) => {
+                                    notesEditedRef.current = true;
+                                    updateActiveNote({ content: e.target.value });
+                                }}
+                                onBlur={() => handleSaveResearchNotes(false)}
+                                rows={14}
+                                className="w-full font-mono text-xs leading-relaxed text-slate-800 bg-slate-50/50 p-4 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400 focus:bg-white transition-all resize-y"
+                                placeholder="Write synthesis notes, methodology comparisons, or linked paper annotations..."
+                            />
+                        </div>
                     </div>
                 </div>
             )}
@@ -1969,12 +2730,12 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                         : 'bg-slate-100 text-slate-700'
                                 }`}>
                                     <span className={`w-1.5 h-1.5 rounded-full ${isS3AOnline ? 'bg-emerald-500' : 'bg-slate-400'}`} />
-                                    {isS3AOnline ? 'S3A Local Lab Online (127.0.0.1:8080)' : 'Dual-Mode Fallback Ready'}
+                                    {isS3AOnline ? 'S3A LRS Server: Online' : 'S3A LRS Server: Offline (.s3a export)'}
                                 </span>
                             </div>
                         </div>
                         <p className="text-xs text-slate-500 leading-relaxed max-w-2xl">
-                            The S3A Local Research Lab Bridge acts like the Zotero Connector: when your local engine is running at <code>127.0.0.1:8080</code>, sessions stream directly into high-performance database <code>scholar_live_lab.s3a</code>. If offline, Scholar Explorer generates a genuine portable S3A snapshot file (.s3a binary).
+                            Research trace telemetry connects to the hosted <strong>S3A LRS Server</strong> via <code className="font-mono text-slate-700">/api/xapi/about</code>. Download a portable <code className="font-mono text-slate-700">.s3a</code> snapshot anytime for offline archival.
                         </p>
                     </div>
 
@@ -2008,21 +2769,14 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                     ? 'Stream curated literature into your local S3A high-performance database.' 
                                     : 'Open the snapshot dialog to review the contract or download the bundled snapshot.'}
                             </p>
-                            <p className="text-[11px] text-slate-500">
-                                Query settings are not saved in the file yet
-                            </p>
                         </div>
 
                         <div className="flex flex-col sm:flex-row items-center gap-3">
-                            {papers.length === 0 && (
-                                <span className="text-xs text-slate-500">
-                                    Stage at least one paper to export.
-                                </span>
-                            )}
                             <button
                                 type="button"
                                 onClick={onOpenSnapshotDialog}
                                 disabled={papers.length === 0}
+                                title={papers.length === 0 ? 'Stage at least one paper to export.' : undefined}
                                 className={`inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-lg disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-xs ${
                                     isS3AOnline 
                                         ? 'bg-emerald-700 hover:bg-emerald-800 text-white' 

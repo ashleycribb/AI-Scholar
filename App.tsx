@@ -32,7 +32,7 @@ import { BridgesAndSyncModal } from './components/BridgesAndSyncModal';
 import { Header } from './components/Header';
 import { InitialSearchScreen } from './components/InitialSearchScreen';
 import { SearchForm } from './components/SearchForm';
-import { ResearcherWorkspace } from './components/ResearcherWorkspace';
+import { ResearcherWorkspace, type WorkspaceTab } from './components/ResearcherWorkspace';
 import { SaveStatusBanner } from './components/SaveStatusBanner';
 import { reportFailed } from './services/saveStatus';
 import { saveAccountCopy, saveQueueChanges } from './services/workspaceSaves';
@@ -76,6 +76,7 @@ import { ResourceStatusAlertsBanner } from './components/ResourceStatusAlertsBan
 import {
   searchVerifiedRegistry,
   searchRegistryRemoteFirst,
+  hydrateFromRegistry,
   getResourceStatusAlerts,
   fetchResourceStatusAlertsRemoteFirst,
   upgradeWorkspaceResourceAlert,
@@ -202,6 +203,7 @@ import {
     checkS3ALocalHealth, 
     syncToS3ALocalLab, 
     convertPapersToS3APayload, 
+    getWorkspaceSnapshotContext,
     downloadFallbackSnapshot, 
     buildScholarExportBaseName,
     DEFAULT_TARGET_DB,
@@ -281,6 +283,7 @@ const App: React.FC = () => {
   // --- UI MODAL & TOAST STATE ---
   const [showLogin, setShowLogin] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('overview');
   const [showProxy, setShowProxy] = useState(false);
   const [showConnections, setShowConnections] = useState(false);
   const [showBridgesModal, setShowBridgesModal] = useState(false);
@@ -580,6 +583,7 @@ const App: React.FC = () => {
 
   const fetchSciteTallies = async (papersToEnrich: ResearchPaper[]) => {
       const dois = papersToEnrich
+          .filter(p => p.registryStatus !== 'verified')
           .map(p => p.doi)
           .filter((doi): doi is string => !!doi);
       
@@ -778,7 +782,8 @@ const App: React.FC = () => {
   };
 
   // --- SEARCH HANDLER ---
-  const handleSearch = async (searchQuery: string, options: AdvancedSearchOptions) => {
+  const handleSearch = async (searchQuery: string, options: AdvancedSearchOptions, stayInCurrentView = false) => {
+    setQuery(searchQuery);
     setIsLoading(true);
     setError(null);
     scoringRunRef.current += 1;
@@ -792,7 +797,9 @@ const App: React.FC = () => {
     setPage(1);
     setHasMore(false);
     setCurrentSearchOptions(options);
-    setActiveNav('results'); // Auto-transition to results tab
+    if (!stayInCurrentView) {
+      setActiveNav('results'); // Auto-transition to results tab
+    }
 
     // Initialize System Execution State
     setSystemExecution({
@@ -936,19 +943,20 @@ const App: React.FC = () => {
           }
       );
       
-      setPapers(results);
+      const { papers: hydratedResults } = await hydrateFromRegistry(results);
+      setPapers(hydratedResults);
       setHasMore(moreAvailable);
       setIsLoading(false); 
 
       // Explorer Mode xAPI Telemetry: searched
-      trackExplorerSearch(searchQuery, results.length, { domain: options.domain || 'all', startYear: options.startYear, endYear: options.endYear })
+      trackExplorerSearch(searchQuery, hydratedResults.length, { domain: options.domain || 'all', startYear: options.startYear, endYear: options.endYear })
         .catch(err => console.warn('[Explorer Telemetry] Search tracking error:', err)); 
 
-      fetchSciteTallies(results);
+      fetchSciteTallies(hydratedResults);
 
       try {
-          const finalStage = await runScoring(results, searchQuery);
-          const scoredCount = results.length;
+          const finalStage = await runScoring(hydratedResults, searchQuery);
+          const scoredCount = hydratedResults.length;
 
           setSystemExecution(prev => ({
               ...prev,
@@ -1142,11 +1150,24 @@ const App: React.FC = () => {
   }, [papers, sortConfig]);
 
   // Rename "Workspace Paper" as "Selection Queue Paper"
+  const handleUpdateVerifiedPaper = React.useCallback((updated: ResearchPaper) => {
+      setPapers(prev => prev.map(p => p.id === updated.id ? updated : p));
+      setWorkspacePapers(prev => prev.map(p => p.id === updated.id ? updated : p));
+      setSelectedPaper(prev => (prev && prev.id === updated.id ? updated : prev));
+  }, []);
+
   const handleToggleWorkspacePaper = (paper: ResearchPaper) => {
       const exists = queueContains(workspacePapers, paper);
       if (!exists) {
           // Add paper to the S3A session once, when the user selects it
           stagePaperInS3ASession(paper);
+          if (paper.registryStatus !== 'verified') {
+              hydrateFromRegistry([paper]).then(({ papers: [hydrated], hitCount }) => {
+                  if (hitCount > 0 && hydrated) {
+                      handleUpdateVerifiedPaper(hydrated);
+                  }
+              }).catch(() => {});
+          }
       }
       setWorkspacePapers(prev => {
           const alreadyExists = queueContains(prev, paper);
@@ -1242,6 +1263,9 @@ const App: React.FC = () => {
   };
 
   const handleGenerateLaymanSummary = async (paper: ResearchPaper) => {
+      if (paper.registryStatus === 'verified' && paper.laymanSummary) {
+          return;
+      }
       setPapers(prev => prev.map(p => p.id === paper.id ? { ...p, isLaymanLoading: true } : p));
       setScoutCandidates(prev => prev.map(p => p.id === paper.id ? { ...p, isLaymanLoading: true } : p));
       
@@ -1479,16 +1503,19 @@ const App: React.FC = () => {
 
   // --- DYNAMIC DISCOVERY SNAPSHOT EXPORT CONTRACT ---
   const snapshotJsonString = useMemo(() => {
+      const workspaceContext = getWorkspaceSnapshotContext();
       const contract = buildDiscoveryContract({
           papers: workspacePapers,
           researcherEvents,
-          query: query || scoutTopic || "Source Discovery Exploration",
+          query: workspaceContext.research_question || query || scoutTopic || "Source Discovery Exploration",
           querySettings: {
               domain: currentSearchOptions.domain || "all",
+              filters: currentSearchOptions,
               depth: summaryLength,
               style: summaryStyle,
               deep_research_mode: false,
-              ai_source_scout: scoutCandidates.length > 0
+              ai_source_scout: scoutCandidates.length > 0,
+              ...workspaceContext
           },
           services: scoutServices,
           appUrl: window.location.origin,
@@ -1513,15 +1540,18 @@ const App: React.FC = () => {
           ? 'Pinging S3A Local Lab Engine (127.0.0.1:8080)...'
           : 'Preparing a portable .s3a file for your local lab...');
 
+      const workspaceContext = getWorkspaceSnapshotContext();
       const s3aPayload = convertPapersToS3APayload(
           workspacePapers,
-          query || scoutTopic || "Scholarly Research Session",
+          workspaceContext.research_question || query || scoutTopic || "Scholarly Research Session",
           {
               domain: currentSearchOptions.domain || "all",
+              filters: currentSearchOptions,
               depth: summaryLength,
               style: summaryStyle,
               deep_research_mode: false,
-              ai_source_scout: scoutCandidates.length > 0
+              ai_source_scout: scoutCandidates.length > 0,
+              ...workspaceContext
           },
           scoutServices
       );
@@ -1886,6 +1916,7 @@ const App: React.FC = () => {
                                   userSettings={userSettings}
                                   onGenerateLaymanSummary={handleGenerateLaymanSummary}
                                   searchQuery={query}
+                                  onUpdatePaper={handleUpdateVerifiedPaper}
                               />
 
                               {/* Local Machine Boundary Advisory */}
@@ -1964,6 +1995,8 @@ const App: React.FC = () => {
                       selectedDomain={currentSearchOptions.domain}
                       onRetrySearchSynthesis={handleRetrySynthesis}
                       model={selectedModel}
+                      activeTab={workspaceTab}
+                      onTabChange={setWorkspaceTab}
                   />
               );
 
@@ -2176,9 +2209,7 @@ const App: React.FC = () => {
                                       </button>
                                   </div>
 
-                                  <p className="text-[11px] text-slate-500">
-                                      Query settings are not saved in the file yet
-                                  </p>
+                                  {/* Removed outdated query settings warning */}
 
                                   {s3aExportError && (
                                       <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium">
@@ -2584,6 +2615,24 @@ const App: React.FC = () => {
                       user={user}
                       workspacePapers={workspacePapers}
                       searchQuery={query}
+                      searchResults={papers}
+                      searchOptions={currentSearchOptions}
+                      isSearching={isLoading}
+                      searchAnalysis={analysis}
+                      searchSummary={summary}
+                      isSearchAnalysisLoading={isAnalysisLoading}
+                      isSearchSummaryLoading={isSummaryLoading}
+                      summaryLength={summaryLength}
+                      summaryStyle={summaryStyle}
+                      onRunSearch={(q, opts) => handleSearch(q, opts, true)}
+                      onToggleWorkspacePaper={handleToggleWorkspacePaper}
+                      onSelectPaper={(paper) => {
+                          setAppMode('search');
+                          navigateToPaperDetail(paper, workspacePaperIds.has(paper.id) ? 'queue' : 'results');
+                      }}
+                      onOpenSnapshotDialog={() => setShowExportModal(true)}
+                      onRetrySearchSynthesis={handleRetrySynthesis}
+                      activeSearchSources={activeSearchSources.map(s => s.name)}
                       testResults={[]} 
                       runTestHarness={() => {}} 
                       userStudyData={[]} 
@@ -2821,6 +2870,7 @@ const App: React.FC = () => {
             projectName={activeProjectName !== 'General Research' ? activeProjectName : ''}
             querySettings={{
                 domain: currentSearchOptions.domain || "all",
+                filters: currentSearchOptions,
                 depth: summaryLength,
                 style: summaryStyle
             }}

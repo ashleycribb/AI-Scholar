@@ -17,7 +17,6 @@ export const SERVER_DATA_FILES = {
   auth: "auth.sqlite",
   provenance: "research_provenance.sqlite",
   sourceRegistry: "source_registry.json",
-  analytics: "tensor_lrs.duckdb",
 } as const;
 
 export function serverDataDir(env: NodeJS.ProcessEnv = process.env): string {

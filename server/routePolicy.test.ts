@@ -28,8 +28,8 @@ describe("matching", () => {
   });
 
   test("path tricks cannot dodge a rule: case, trailing slashes, HEAD", () => {
-    expect(normalizePath("/API/Local/Verify///")).toBe("/api/local/verify");
-    expect(matchRule("POST", "/API/Local/Verify/")?.id).toBe("local-verify");
+    expect(normalizePath("/API/Local/Vault///")).toBe("/api/local/vault");
+    expect(matchRule("GET", "/API/Local/Vault/")?.id).toBe("local-vault");
     expect(matchRule("HEAD", "/api/marketplace/capabilities")?.id).toBe("marketplace-get");
     expect(matchRule("POST", "/api//local/verify")).toBe(DEFAULT_RULE); // empty segment never matches a rule
     expect(matchRule("POST", "/api/local/verify/../vault")).toBe(DEFAULT_RULE);
@@ -42,7 +42,6 @@ describe("matching", () => {
       ["DELETE", "/xapi/statements/by-actor"], ["POST", "/xapi/statements/delete-by-actor"], ["DELETE", "/xapi/statements"],
       ["DELETE", "/xapi/actors/abc"], ["DELETE", "/api/lrs/actors/abc"],
       ["GET", "/api/lrs/status"], ["GET", "/api/lrs/sql-lrs/statements"], ["POST", "/api/lrs/sql-lrs/statements"],
-      ["GET", "/api/lrs/duckdb-lrs/statements"], ["POST", "/api/lrs/duckdb-lrs/statements"], ["GET", "/api/analytics/duckdb-export"],
       ["POST", "/api/provenance/claims"], ["POST", "/api/provenance/evidence"], ["GET", "/api/provenance/claims/x"], ["GET", "/api/provenance/sessions/x"],
       ["POST", "/api/marketplace/capabilities"], ["GET", "/api/marketplace/capabilities"],
       ["GET", "/mcp"], ["POST", "/mcp/messages"], ["GET", "/api/local/vault"], ["POST", "/api/local/verify"],
@@ -57,12 +56,11 @@ describe("matching", () => {
 
   test("roles: destructive and tool-running routes are not open to every signed-in user", () => {
     const roles = (m: string, p: string) => { const a = matchRule(m, p)!.access; return a.kind === "signed-in" ? a.roles : "public"; };
-    expect(roles("POST", "/api/local/verify")).toEqual(["researcher"]);
+    expect(roles("GET", "/api/local/vault")).toEqual(["researcher"]);
     expect(roles("GET", "/mcp")).toEqual(["researcher"]);
     expect(roles("POST", "/api/marketplace/capabilities")).toEqual(["researcher"]);
     expect(roles("POST", "/api/sources/approve/x")).toEqual(["researcher", "committee"]);
     expect(roles("DELETE", "/xapi/statements/by-actor")).toEqual(["participant", "researcher"]); // committee cannot delete
-    expect(roles("GET", "/api/analytics/duckdb-export")).toEqual(["researcher", "committee"]);
   });
 });
 
@@ -98,16 +96,15 @@ describe("completeness: no route in server.ts or server/lrsRoutes.ts is outside 
   }
 
   test("routes mounted through routers are covered too", () => {
-    // app.use("/api/local", createLocalVerifyRouter()) -> POST /verify; mcpServer.mount(app, "/mcp"); approval router; gemini; auth.
-    for (const [m, p] of [["POST", "/api/local/verify"], ["GET", "/mcp"], ["POST", "/mcp/messages"], ["GET", "/api/sources/approve-token"], ["POST", "/api/sources/approve-token"], ["POST", "/api/gemini/generate"], ["POST", "/api/embed"], ["POST", "/api/auth/logout"]] as const) {
+    // mcpServer.mount(app, "/mcp"); approval router; gemini; auth.
+    for (const [m, p] of [["GET", "/mcp"], ["POST", "/mcp/messages"], ["GET", "/api/sources/approve-token"], ["POST", "/api/sources/approve-token"], ["POST", "/api/gemini/generate"], ["POST", "/api/embed"], ["POST", "/api/auth/logout"]] as const) {
       expect(matchRule(m, p), `${m} ${p}`).not.toBe(DEFAULT_RULE);
     }
     const server = fs.readFileSync(path.join(process.cwd(), "server.ts"), "utf8");
-    expect(server).toContain('createLocalVerifyRouter()');
     expect(server).toContain('mcpServer.mount(app, "/mcp")');
     // every app.use mount under a governed prefix is one we know about
     const mounts = [...server.matchAll(/\bapp\.use\(\s*"(\/(?:api|xapi|mcp)[^"]*)"/g)].map(m => m[1]).sort();
-    expect(mounts).toEqual(["/api/auth", "/api/embed", "/api/gemini", "/api/local", "/api/sources", "/xapi"].sort());
+    expect(mounts).toEqual(["/api/auth", "/api/embed", "/api/gemini", "/api/sources", "/xapi"].sort());
   });
 
   test("the wildcard CORS header is gone", () => {

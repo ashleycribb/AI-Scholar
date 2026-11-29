@@ -333,16 +333,18 @@ export const S3AClaimGovernanceCard: React.FC<S3AClaimGovernanceCardProps> = ({
             <span>{reviewRequested ? 'Review Requested' : 'Request Review'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleTestDeniedTool}
-            disabled={isVerifying}
-            className="py-2.5 px-3 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-all border border-rose-200"
-            title="Test Denied Tool (TOOL_PUBLISH) to verify policy blocking"
-          >
-            <Lock className="w-3.5 h-3.5 text-rose-500" />
-            <span>Test Denied Tool (TOOL_PUBLISH)</span>
-          </button>
+          {Boolean((import.meta as any).env?.DEV) && (
+            <button
+              type="button"
+              onClick={handleTestDeniedTool}
+              disabled={isVerifying}
+              className="py-2.5 px-3 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-all border border-rose-200"
+              title="Test Denied Tool (TOOL_PUBLISH) to verify policy blocking"
+            >
+              <Lock className="w-3.5 h-3.5 text-rose-500" />
+              <span>Test Denied Tool (TOOL_PUBLISH)</span>
+            </button>
+          )}
         </div>
       )}
 

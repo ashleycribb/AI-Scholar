@@ -104,6 +104,7 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
         const doiCount = papers.filter(p => Boolean(p.doi?.trim())).length;
         const retractedCount = papers.filter(p => Boolean(p.isRetracted)).length;
         const openAccessCount = papers.filter(p => Boolean(p.isOpenAccess)).length;
+        const registryHitsCount = papers.filter(p => p.registryStatus === 'verified').length;
 
         return {
             totalPapers,
@@ -118,7 +119,8 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
             uniqueVenueCount: venueMap.size,
             doiCount,
             retractedCount,
-            openAccessCount
+            openAccessCount,
+            registryHitsCount
         };
     }, [papers]);
 
@@ -207,6 +209,10 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
                                     <span className="text-slate-300">•</span>
                                     <span className={bibliometrics.retractedCount > 0 ? 'text-rose-600 font-semibold' : 'text-emerald-700 font-medium'}>
                                         {bibliometrics.retractedCount > 0 ? `${bibliometrics.retractedCount} retracted flagged` : '0 retractions flagged'}
+                                    </span>
+                                    <span className="text-slate-300">•</span>
+                                    <span className="text-indigo-700 font-semibold">
+                                        Registry Hit Rate: {bibliometrics.registryHitsCount} of {bibliometrics.totalPapers} papers loaded from Verified Registry — API &amp; token calls skipped
                                     </span>
                                 </div>
                             )}

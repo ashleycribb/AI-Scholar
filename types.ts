@@ -170,6 +170,12 @@ export interface ResearchPaper {
   isRetracted?: boolean;
   isInDoaj?: boolean;
   enrichmentSource?: string;
+
+  // Verified Paper Registry (Record of Truth)
+  registryStatus?: 'verified' | 'superseded' | 'corrected' | 'retracted' | 'withdrawn' | 'unverified';
+  verifiedAt?: string;
+  registrySource?: string;
+  cachedCitations?: Partial<Record<CitationStyle, string>>;
   
   // Scholar Bridge Sync Status
   scholarKey?: string; // The item key in the library if synced

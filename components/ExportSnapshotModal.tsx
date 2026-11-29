@@ -21,9 +21,11 @@ import {
 } from 'lucide-react';
 import type { ResearchPaper } from '../types';
 import { 
-    checkS3ALocalHealth, 
-    syncToS3ALocalLab, 
-    convertPapersToS3APayload, 
+    checkS3ALocalHealth,
+    checkS3ALrsHealth,
+    syncToS3ALocalLab,
+    convertPapersToS3APayload,
+    getWorkspaceSnapshotContext,
     downloadFallbackSnapshot,
     buildScholarExportBaseName,
     S3ASnapshotPayload, 
@@ -96,15 +98,18 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
     const [selectedFormat, setSelectedFormat] = useState<'s3a' | 'json'>('s3a');
     const [debugSimulatedToggle, setDebugSimulatedToggle] = useState(false);
     const [simulatedPreview, setSimulatedPreview] = useState(false);
-    const debugEnabled = isLabSyncDebugEnabled();
+    const debugEnabled = Boolean((import.meta as any).env?.DEV) && isLabSyncDebugEnabled();
     const simulatedOnlineMode = debugEnabled && debugSimulatedToggle;
     const liveHandoff = isLiveLabHandoffAvailable();
 
     const computedBaseName = buildScholarExportBaseName(exportFileName || searchQuery || projectName || 'research-session');
 
-    // Re-check daemon health when modal opens
+    const [s3aLrsOnline, setS3aLrsOnline] = useState<boolean>(false);
+
+    // Re-check S3A LRS Server health (/api/xapi/about) & local daemon when modal opens
     useEffect(() => {
         if (isOpen) {
+            checkS3ALrsHealth().then(({ online }) => setS3aLrsOnline(online)).catch(() => setS3aLrsOnline(false));
             if (isLiveLabHandoffAvailable()) {
                 checkDaemonStatus();
             } else {
@@ -153,10 +158,12 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
     const handlePrimarySaveAction = async () => {
         if (workspacePapers.length === 0) return;
 
+        const workspaceContext = getWorkspaceSnapshotContext();
+        const enrichedSettings = { ...querySettings, ...workspaceContext };
         const payload: S3ASnapshotPayload = convertPapersToS3APayload(
             workspacePapers,
-            searchQuery || projectName || 'Scholarly Research Session',
-            querySettings,
+            workspaceContext.research_question || searchQuery || projectName || 'Scholarly Research Session',
+            enrichedSettings,
             services
         );
 
@@ -199,10 +206,12 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
 
     const handleDownloadFallback = async () => {
         if (workspacePapers.length === 0) return;
+        const workspaceContext = getWorkspaceSnapshotContext();
+        const enrichedSettings = { ...querySettings, ...workspaceContext };
         const payload: S3ASnapshotPayload = convertPapersToS3APayload(
             workspacePapers,
-            searchQuery || projectName || 'Scholarly Research Session',
-            querySettings,
+            workspaceContext.research_question || searchQuery || projectName || 'Scholarly Research Session',
+            enrichedSettings,
             services
         );
         try {
@@ -324,21 +333,17 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
 
                             <div className="flex items-center gap-1.5 font-medium">
                                 <span className={`font-semibold ${liveHandoff && effectiveOnline ? 'text-emerald-950' : 'text-slate-900'}`}>
-                                    {!liveHandoff
-                                        ? HOSTED_LAB_DOWNLOAD_LABEL
-                                        : isCheckingDaemon 
-                                            ? 'Pinging Local Lab daemon...' 
-                                            : isDaemonOnline
-                                                ? 'S3A Local Lab Online' 
-                                                : simulatedOnlineMode
-                                                    ? 'Simulated'
-                                                    : 'S3A Local Lab Offline'}
+                                    {isCheckingDaemon 
+                                        ? 'Pinging S3A LRS Server...' 
+                                        : s3aLrsOnline || isDaemonOnline
+                                            ? 'S3A LRS Server Online' 
+                                            : simulatedOnlineMode
+                                                ? 'Simulated'
+                                                : 'S3A LRS Server Offline'}
                                 </span>
-                                {liveHandoff && (
-                                    <span className="font-mono text-[11px] opacity-70">
-                                        (127.0.0.1:8080)
-                                    </span>
-                                )}
+                                <span className="font-mono text-[11px] opacity-70">
+                                    (/api/xapi/about)
+                                </span>
                             </div>
                         </div>
 
@@ -780,11 +785,11 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
                             </button>
                         </div>
                     </div>
-                    <p className="text-[11px] text-slate-500 text-right">
-                        {liveHandoff
-                            ? 'Query settings are not saved in the file yet'
-                            : HOSTED_LAB_HANDOFF_HINT}
-                    </p>
+                    {!liveHandoff && (
+                        <p className="text-[11px] text-slate-500 text-right">
+                            {HOSTED_LAB_HANDOFF_HINT}
+                        </p>
+                    )}
                 </div>
             </div>
         </div>

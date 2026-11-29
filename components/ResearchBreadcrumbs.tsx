@@ -75,7 +75,7 @@ export const ResearchBreadcrumbs: React.FC<ResearchBreadcrumbsProps> = ({
                 return { 
                     category: 'Workspace', 
                     label: 'Local Lab Bridge & Ingest', 
-                    badge: isLocalLabOnline ? '127.0.0.1:8080' : 'Offline Mode',
+                    badge: isLocalLabOnline ? 'S3A LRS Server' : 'Offline Mode',
                     icon: HardDrive 
                 };
             case 'assistant':
@@ -187,7 +187,7 @@ export const ResearchBreadcrumbs: React.FC<ResearchBreadcrumbsProps> = ({
                 {/* Local Daemon Health Pill */}
                 <div 
                     className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-slate-100/80 border border-slate-200 text-[11px] font-mono text-slate-600"
-                    title={isLocalLabOnline ? "S3A Local Lab daemon is connected at 127.0.0.1:8080" : "S3A Local Lab daemon is currently offline (portable snapshots active)"}
+                    title={isLocalLabOnline ? "S3A LRS Server is connected" : "S3A LRS Server is currently offline (portable snapshots active)"}
                 >
                     <span className={`w-1.5 h-1.5 rounded-full ${isLocalLabOnline ? 'bg-emerald-500' : 'bg-slate-400'}`} />
                     <span className="hidden md:inline text-slate-500">Daemon:</span>

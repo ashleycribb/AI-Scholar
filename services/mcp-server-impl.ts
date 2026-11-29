@@ -8,7 +8,6 @@ import {
   ReadResourceRequestSchema,
   ListResourceTemplatesRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
-import { spawn } from "child_process";
 import express from "express";
 import path from "path";
 import fs from "fs";
@@ -18,7 +17,6 @@ import {
   getPackById 
 } from "./marketplaceService.js";
 import { registerCapabilityToolInAgent } from "./agentService.js";
-import { resolveVaultFile, VaultPathError } from "../server/localVerify.js";
 import { recordClaim, linkClaimEvidence, getClaimProvenance, getResearchGraph } from "../server/provenanceDatabase.js";
 
 /**
@@ -66,42 +64,6 @@ export class WorkspaceMcpServer {
           }
         },
         {
-          name: "ingest_to_local_vault",
-          description: "Trigger the local AI Lab to ingest a paper: downloads PDF, converts to MarkDown via MarkItDown, and indexes to DuckDB.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              paperId: { type: "string" },
-              doi: { type: "string" },
-              pdfUrl: { type: "string" },
-              title: { type: "string" }
-            },
-            required: ["paperId", "title"]
-          }
-        },
-        {
-          name: "get_vault_audit_trail",
-          description: "Retrieve the Logician Trust Audit trail for a specific paper from the local DuckDB LRS.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              doi: { type: "string" }
-            },
-            required: ["doi"]
-          }
-        },
-        {
-          name: "run_logician_verification",
-          description: "Wake up the Logician Nanobot to read the ingested Markdown file, check it against EdTech logic rules, and write a Trust Audit to the DuckDB Tensor LRS.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              mdxPath: { type: "string", description: "Path to the markdown file in the vault." }
-            },
-            required: ["mdxPath"]
-          }
-        },
-        {
           name: "publish_capability_pack",
           description: "Publish or update an ontological Capability Pack to the central Scholar Explorer Capability Marketplace.",
           inputSchema: {
@@ -134,37 +96,6 @@ export class WorkspaceMcpServer {
             properties: {
               since: { type: "string", description: "ISO 8601 timestamp or millisecond timestamp string." }
             }
-          }
-        },
-        {
-          name: "learnmcp_query_audit_trail",
-          description: "Query DuckDB xAPI audit trail for AI actions or human actions by session UUID, paper DOI, or agent name.",
-          inputSchema: {
-            type: "object",
-            properties: {
-              sessionUuid: { type: "string", description: "Session UUID to filter statements" },
-              doi: { type: "string", description: "Paper DOI to filter statements" },
-              agent: { type: "string", description: "Agent name filter" },
-              limit: { type: "number", description: "Maximum statements to return" }
-            }
-          }
-        },
-        {
-          name: "learnmcp_record_statement",
-          description: "Record an xAPI statement conforming to the Research Traceability profile to DuckDB (for AI) or Yet SQL LRS (for humans).",
-          inputSchema: {
-            type: "object",
-            properties: {
-              actorName: { type: "string", description: "Actor or agent name" },
-              verbId: { type: "string", description: "xAPI verb URI from ontology" },
-              verbDisplay: { type: "string", description: "Human-readable verb display" },
-              objectId: { type: "string", description: "Object URI / DOI / URN" },
-              objectName: { type: "string", description: "Object title / definition" },
-              lrsTarget: { type: "string", enum: ["duckdb-vertical-lrs", "yet-sql-lrs"], description: "Destination LRS" },
-              sessionUuid: { type: "string", description: "Session UUID for traceability" },
-              details: { type: "object", description: "Result and extension metadata" }
-            },
-            required: ["actorName", "verbId", "objectId", "lrsTarget"]
           }
         },
         {
@@ -271,249 +202,6 @@ export class WorkspaceMcpServer {
         );
         return {
           content: [{ type: "text", text: JSON.stringify(results, null, 2) }]
-        };
-      }
-
-      if (name === "ingest_to_local_vault") {
-        const { paperId, doi, pdfUrl, title } = args as { paperId: string, doi?: string, pdfUrl?: string, title: string };
-        
-        console.log(`[Workspace Server] Initiating ingestion for "${title}"...`);
-        
-        // Handoff to Python Nanobot
-        const pythonScript = path.join(process.cwd(), "local_engine", "nanobots", "ingestor.py");
-        
-        return new Promise((resolve) => {
-          const child = spawn("python3", [
-            pythonScript, 
-            doi || "no_doi", 
-            pdfUrl || "no_url",
-            title
-          ]);
-
-          let output = "";
-          let errorOutput = "";
-
-          child.stdout.on("data", (data) => {
-            const str = data.toString();
-            output += str;
-            // Send real-time log back to platform via MCP logging
-            this.server.sendLoggingMessage({
-              level: "info",
-              data: `[Ingestor] ${str.trim()}`,
-              logger: "python-nanobot"
-            });
-          });
-
-          child.stderr.on("data", (data) => {
-            errorOutput += data.toString();
-          });
-
-          child.on("close", (code) => {
-            if (code === 0) {
-              this.localLibrary.push({ 
-                id: `loc_${Date.now()}`, 
-                title, 
-                ingestedAt: new Date().toISOString(),
-                status: "vaulted"
-              });
-              resolve({
-                content: [{ 
-                  type: "text", 
-                  text: `Successfully ingested "${title}" to local AI vault.\n\nLab Output:\n${output}` 
-                }]
-              });
-            } else {
-              resolve({
-                isError: true,
-                content: [{ 
-                  type: "text", 
-                  text: `Failed to ingest paper. Code: ${code}\nError: ${errorOutput}` 
-                }]
-              });
-            }
-          });
-        });
-      }
-
-      if (name === "get_vault_audit_trail") {
-        const { doi } = args as { doi: string };
-        const pythonScript = path.join(process.cwd(), "local_engine", "nanobots", "querier.py");
-
-        return new Promise((resolve) => {
-          const child = spawn("python3", [pythonScript, doi]);
-          let output = "";
-          
-          child.stdout.on("data", (data) => {
-            output += data.toString();
-          });
-
-          child.on("close", (code) => {
-            if (code === 0) {
-              resolve({
-                content: [{ type: "text", text: output.trim() }]
-              });
-            } else {
-              resolve({
-                isError: true,
-                content: [{ type: "text", text: JSON.stringify({ error: `Code ${code}` }) }]
-              });
-            }
-          });
-        });
-      }
-
-      if (name === "run_logician_verification") {
-        const { mdxPath } = args as { mdxPath: string };
-        const pythonScript = path.join(process.cwd(), "local_engine", "nanobots", "logician.py");
-        
-        // Same confinement as POST /api/local/verify: only .md/.mdx files inside the vault.
-        let safePath: string;
-        try {
-          const vaultDir = path.join(process.cwd(), "local_engine", "vault");
-          safePath = resolveVaultFile(vaultDir, typeof mdxPath === "string" ? mdxPath.replace(/^(\.\/)?(local_engine\/)?vault\//, "") : mdxPath);
-        } catch (e) {
-          if (e instanceof VaultPathError) {
-            return { isError: true, content: [{ type: "text", text: "Invalid mdxPath: must be a .md/.mdx file inside the local vault." }] };
-          }
-          throw e;
-        }
-
-        console.log(`[Workspace Server] Initiating Logician verification for "${path.basename(safePath)}"...`);
-
-        return new Promise((resolve) => {
-          const child = spawn("python3", [pythonScript, safePath]);
-          let output = "";
-          let errorOutput = "";
-          
-          child.stdout.on("data", (data) => {
-            const str = data.toString();
-            output += str;
-            // Send real-time log back to platform via MCP logging
-            this.server.sendLoggingMessage({
-              level: "info",
-              data: `[Logician] ${str.trim()}`,
-              logger: "python-nanobot"
-            });
-          });
-
-          child.stderr.on("data", (data) => {
-            errorOutput += data.toString();
-          });
-
-          child.on("close", (code) => {
-            if (code === 0 || code === null || !code) { // logician.py doesn't error out generally
-              resolve({
-                content: [{ 
-                    type: "text", 
-                    text: `Logician completed analysis.\n\nOutput:\n${output}` 
-                }]
-              });
-            } else {
-              resolve({
-                isError: true,
-                content: [{ type: "text", text: `Logician Error. Code ${code}\nError: ${errorOutput}` }]
-              });
-            }
-          });
-        });
-      }
-
-      if (name === "learnmcp_query_audit_trail") {
-        const { sessionUuid, doi, agent, limit } = (args || {}) as any;
-        const { getDuckDbStatements } = await import("../server/lrsDatabase.js");
-        const results = await getDuckDbStatements({
-          sessionUuid,
-          agent,
-          limit: limit || 50,
-          // The MCP endpoint is researcher/admin-only (server/routePolicy.ts), so full scope is correct here.
-          scope: { kind: "all" }
-        });
-
-        // If doi was specified, filter by matching object id
-        const filtered = doi ? results.filter(r => JSON.stringify(r).includes(doi)) : results;
-
-        return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              engine: "DuckDB Vertical LRS",
-              count: filtered.length,
-              statements: filtered
-            }, null, 2)
-          }]
-        };
-      }
-
-      if (name === "learnmcp_record_statement") {
-        const { actorName, verbId, verbDisplay, objectId, objectName, lrsTarget, sessionUuid, details } = (args || {}) as any;
-        const stmt = {
-          id: `stmt-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
-          actor: {
-            name: actorName,
-            account: { homePage: "https://scholar-explorer.com", name: actorName }
-          },
-          verb: {
-            id: verbId,
-            display: { "en-US": verbDisplay || verbId }
-          },
-          object: {
-            id: objectId,
-            definition: { name: { "en-US": objectName || objectId } }
-          },
-          result: details,
-          context: {
-            platform: "Scholar Explorer MCP",
-            sessionUuid,
-            extensions: details
-          },
-          timestamp: new Date().toISOString(),
-          stored: new Date().toISOString(),
-          lrsTarget
-        };
-
-        // S3A snapshot is the authoritative ledger and single source of truth
-
-        return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              status: "success",
-              id: stmt.id,
-              target: "s3a-authoritative",
-              message: "Statement acknowledged (S3A snapshot is single source of truth)"
-            }, null, 2)
-          }]
-        };
-      }
-
-      if (name === "learnmcp_get_status") {
-        const { getSqlLrsCount, getDuckDbStats } = await import("../server/lrsDatabase.js");
-        const sqlCount = getSqlLrsCount();
-        const duckDbStats = await getDuckDbStats();
-
-        return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              yetSqlLrs: {
-                status: "active",
-                totalStatements: sqlCount,
-                dbEngine: "Yet SQL LRS (SQLite Engine: local_engine/sql_lrs.sqlite)"
-              },
-              learnMcpXapi: {
-                status: "active",
-                version: "0.1.0-learnmcp",
-                mcpToolsRegistered: 6,
-                profileUri: "/xapi/research_traceability_profile.json"
-              },
-              duckDbVerticalLrs: {
-                status: "active",
-                totalStatements: duckDbStats.totalStatements,
-                dbEngine: "DuckDB Vertical Columnar Engine (local_engine/tensor_lrs.duckdb)",
-                activeSessionsCount: duckDbStats.activeSessionsCount
-              }
-            }, null, 2)
-          }]
         };
       }
 

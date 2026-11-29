@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect } from 'react';
 import type { SemanticSpan, ResearchPaper, PaperAnalysis, AuthorProfile, ModelDefinition, CitationStyle, ConnectedPaper, UserSettings } from '../types';
+import { promotePaperToRegistryRemoteFirst } from '../services/registryService';
 import { AddIcon } from './icons/AddIcon';
 import { PdfIcon } from './icons/PdfIcon';
 import { ScholarIcon } from './icons/ScholarIcon';
@@ -51,6 +52,7 @@ interface PaperDetailsProps {
     onAuthorClick?: (author: AuthorProfile) => void;
     model: ModelDefinition;
     onOpenAnalysis: (paper: ResearchPaper) => void;
+    onUpdatePaper?: (paper: ResearchPaper) => void;
     onFindSimilar: (paper: ResearchPaper) => void;
     isFindingSimilar: boolean;
     userSettings: UserSettings;
@@ -237,7 +239,9 @@ const AuthorList: React.FC<{
 
 
 const PaperDetailsInner: React.FC<PaperDetailsProps> = (props) => {
-    const { paper, isInWorkspace, onToggleWorkspacePaper, onConceptClick, onFindDoi, logAnalyticsEvent, model, onOpenAnalysis, onCitePaper, onAuthorClick, onFindSimilar, isFindingSimilar, userSettings, onGenerateLaymanSummary, searchQuery = '' } = props;
+    const { paper, isInWorkspace, onToggleWorkspacePaper, onConceptClick, onFindDoi, logAnalyticsEvent, model, onOpenAnalysis, onCitePaper, onAuthorClick, onFindSimilar, isFindingSimilar, userSettings, onGenerateLaymanSummary, searchQuery = '', onUpdatePaper } = props;
+    const [isPromotingToRegistry, setIsPromotingToRegistry] = useState(false);
+    const [registrySaveNotice, setRegistrySaveNotice] = useState<string | null>(null);
     const [activeTab, setActiveTab] = useState<'overview' | 'citations' | 'metadata' | 'registries'>('overview');
     
     const [enrichedAbstract, setEnrichedAbstract] = useState<string | null>(null);
@@ -471,7 +475,34 @@ const PaperDetailsInner: React.FC<PaperDetailsProps> = (props) => {
         }
     };
     
+    const handleVerifyAndSaveToRegistry = async () => {
+        if (isPromotingToRegistry) return;
+        setIsPromotingToRegistry(true);
+        setRegistrySaveNotice(null);
+        try {
+            const withCachedCitations: ResearchPaper = {
+                ...paper,
+                ...(quickCitation ? { cachedCitations: { ...(paper.cachedCitations || {}), [selectedStyle]: quickCitation } } : {})
+            };
+            const promoted = await promotePaperToRegistryRemoteFirst(
+                withCachedCitations,
+                userSettings?.orcidId || 'researcher',
+                paper.enrichmentSource || (paper.doi ? 'Crossref/DOI' : 'Scholar Explorer')
+            );
+            onUpdatePaper?.(promoted);
+            setRegistrySaveNotice('Saved to Verified Paper Registry (public metadata only).');
+        } catch (err) {
+            setRegistrySaveNotice(err instanceof Error ? err.message : 'Failed to promote paper to registry.');
+        } finally {
+            setIsPromotingToRegistry(false);
+        }
+    };
+
     const handleQuickCite = async () => {
+        if (paper.cachedCitations?.[selectedStyle]) {
+            setQuickCitation(paper.cachedCitations[selectedStyle] || null);
+            return;
+        }
         setIsCiting(true);
         try {
             const results = await citationService.generateCitations([paper], selectedStyle, model);
@@ -607,6 +638,14 @@ const PaperDetailsInner: React.FC<PaperDetailsProps> = (props) => {
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                             <span className="text-sm text-muted-foreground font-medium">{paper.authors ? `${paper.authors.split(',')[0]} et al.` : (paper.authorList?.[0]?.name ? `${paper.authorList[0].name} et al.` : 'Scholarly Authors')} ({paper.year || 'n.d.'})</span>
                             <DoiDisplay paper={paper} onFindDoi={onFindDoi} />
+                            {paper.registryStatus === 'verified' && (
+                                <span
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full"
+                                    title={`Verified via ${paper.registrySource || 'GCP Registry'}${paper.verifiedAt ? ` at ${paper.verifiedAt}` : ''}`}
+                                >
+                                    ✓ Registry Verified
+                                </span>
+                            )}
                         </div>
                         <SourceCheckBadge paper={paper} />
                         <div className="pt-1 max-w-md">
@@ -1291,20 +1330,38 @@ const PaperDetailsInner: React.FC<PaperDetailsProps> = (props) => {
                             <div>
                                 <h4 className="text-xs font-black uppercase tracking-widest text-indigo-700 flex items-center gap-2">
                                     <Share2 className="w-4 h-4 text-indigo-600" />
-                                    Open Scholarly Registry & PID Lineage Audit
+                                    Verified Paper Registry &amp; PID Lineage Audit
+                                    {paper.registryStatus === 'verified' && (
+                                        <span className="px-2 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded-full normal-case tracking-normal">
+                                            ✓ Registry Verified
+                                        </span>
+                                    )}
                                 </h4>
                                 <p className="text-xs text-slate-600 mt-1">
-                                    Federated linked citations (OpenCitations COCI), DataCite PID Graph, and European grant lineage (OpenAIRE Graph).
+                                    Record of Truth (public bibliographic metadata, DOI, retraction status, and federated PID lineage).
                                 </p>
+                                {registrySaveNotice && (
+                                    <p className="text-xs font-semibold text-emerald-700 mt-1">{registrySaveNotice}</p>
+                                )}
                             </div>
-                            <button
-                                onClick={handleAuditRegistries}
-                                disabled={isRegistryLoading}
-                                className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 shadow-sm"
-                            >
-                                {isRegistryLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                                <span>Re-Audit PIDs</span>
-                            </button>
+                            <div className="flex items-center gap-2 flex-wrap">
+                                <button
+                                    type="button"
+                                    onClick={handleVerifyAndSaveToRegistry}
+                                    disabled={isPromotingToRegistry}
+                                    className="px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 shadow-sm disabled:opacity-50"
+                                >
+                                    <span>{isPromotingToRegistry ? 'Saving...' : paper.registryStatus === 'verified' ? '✓ Update Registry Record' : 'Verify & Save to Registry'}</span>
+                                </button>
+                                <button
+                                    onClick={handleAuditRegistries}
+                                    disabled={isRegistryLoading}
+                                    className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 shadow-sm"
+                                >
+                                    {isRegistryLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                    <span>Re-verify from Live APIs</span>
+                                </button>
+                            </div>
                         </div>
 
                         {/* Open Linked Data Portals Direct Links */}
