@@ -259,12 +259,35 @@ export function registerLrsRoutes(app: Express): void {
     }
   });
 
-  app.all("/api/xapi/*", async (req, res) => {
+  app.all("/api/xapi/*splat", async (req, res) => {
     const baseUrl = getS3ALrsUrl();
-    const subPath = req.params[0] ? `/${req.params[0]}` : "";
+    const rawSplat = (req.params as Record<string, string | string[] | undefined>).splat;
+    const segments = Array.isArray(rawSplat)
+      ? rawSplat
+      : typeof rawSplat === "string" && rawSplat.length > 0
+        ? rawSplat.split("/")
+        : [];
+    if (segments.some((s) => s === "." || s === ".." || s.includes("\\"))) {
+      return res.status(400).json({ error: "Invalid xAPI path" });
+    }
+    const subPath = segments.length > 0 ? `/${segments.join("/")}` : "";
     const qsIdx = req.originalUrl.indexOf("?");
     const qs = qsIdx >= 0 ? req.originalUrl.slice(qsIdx) : "";
-    const targetUrl = `${baseUrl}${subPath}${qs}`;
+    let targetUrl: string;
+    try {
+      const baseParsed = new URL(baseUrl);
+      const targetParsed = new URL(`${baseUrl}${subPath}${qs}`);
+      const basePrefix = baseParsed.pathname.endsWith("/") ? baseParsed.pathname : `${baseParsed.pathname}/`;
+      if (
+        targetParsed.origin !== baseParsed.origin ||
+        (targetParsed.pathname !== baseParsed.pathname && !targetParsed.pathname.startsWith(basePrefix))
+      ) {
+        return res.status(400).json({ error: "Invalid xAPI target path" });
+      }
+      targetUrl = targetParsed.toString();
+    } catch {
+      return res.status(400).json({ error: "Invalid xAPI URL" });
+    }
 
     try {
       const resp = await fetch(targetUrl, {
