@@ -37,19 +37,42 @@ export const CitationModal: React.FC<CitationModalProps> = ({ isOpen, onClose, p
   const [copied, setCopied] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
 
-  const handleGenerate = useCallback(async (style: CitationStyle) => {
+  const handleGenerate = useCallback(async (style: CitationStyle, isCancelled?: () => boolean) => {
     if (!paper) return;
     setIsLoading(true);
     setError(null);
     setCitation(null);
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error('Citation generation timed out.')), 7000);
+    });
+
     try {
-      const result = await citationService.generateCitations([paper], style, model);
-      setCitation(result[0] || null);
+      const result = await Promise.race([
+        citationService.generateCitations([paper], style, model),
+        timeoutPromise
+      ]);
+      if (isCancelled?.()) return;
+      const generated = result[0]?.trim();
+      if (generated) {
+        setCitation(generated);
+      } else {
+        setCitation(citationService.formatInstantCitation(paper, style));
+      }
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : "An unknown error occurred.";
-      setError(errorMessage);
+      if (isCancelled?.()) return;
+      const fallback = citationService.formatInstantCitation(paper, style);
+      if (fallback) {
+        setCitation(fallback);
+        setError('Live CSL/AI formatter unavailable; showing metadata-based citation.');
+      } else {
+        const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred.';
+        setError(errorMessage);
+      }
     } finally {
-      setIsLoading(false);
+      if (!isCancelled?.()) {
+        setIsLoading(false);
+      }
     }
   }, [paper, model]);
 
@@ -60,18 +83,29 @@ export const CitationModal: React.FC<CitationModalProps> = ({ isOpen, onClose, p
   }, [isOpen, initialStyle]);
 
   useEffect(() => {
-    if (isOpen && paper) {
-      handleGenerate(citationStyle);
-    }
+    if (!isOpen || !paper) return;
+    let cancelled = false;
+    handleGenerate(citationStyle, () => cancelled);
+    return () => { cancelled = true; };
   }, [isOpen, paper, citationStyle, handleGenerate]);
 
-  const handleCopy = () => {
-    if (citation) {
-      const plainText = citation.replace(/<[^>]*>?/gm, '');
-      navigator.clipboard.writeText(plainText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+  const handleCopy = async () => {
+    if (!citation) return;
+    const plainText = citation.replace(/<[^>]*>?/gm, '').trim();
+    try {
+      await navigator.clipboard.writeText(plainText);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = plainText;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
     }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   };
 
   const handleExportRIS = async () => {
@@ -141,14 +175,33 @@ export const CitationModal: React.FC<CitationModalProps> = ({ isOpen, onClose, p
                 />
             </div>
 
-            <div className="min-h-[120px]">
+            <div className="min-h-[120px] space-y-3">
                 {isLoading && <LoadingSpinner message="Generating citation..." />}
-                {error && <ErrorMessage message={error} />}
+                {error && !isLoading && (
+                    <div className="flex items-center justify-between gap-3">
+                        <div className="flex-1">
+                            <ErrorMessage message={error} />
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => handleGenerate(citationStyle)}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-md border border-border bg-background hover:bg-accent text-foreground shrink-0"
+                        >
+                            Retry
+                        </button>
+                    </div>
+                )}
                 {citation && !isLoading && (
-                    <SafeHTML
-                        html={citation}
-                        className="p-4 bg-muted/50 border border-border rounded-md text-sm text-foreground leading-relaxed prose max-w-none"
-                    />
+                    citationStyle === 'bibtex' ? (
+                        <pre className="p-4 bg-muted/50 border border-border rounded-md text-xs font-mono text-foreground leading-relaxed overflow-x-auto whitespace-pre-wrap">
+                            {citation}
+                        </pre>
+                    ) : (
+                        <SafeHTML
+                            html={citation}
+                            className="p-4 bg-muted/50 border border-border rounded-md text-sm text-foreground leading-relaxed prose max-w-none"
+                        />
+                    )
                 )}
             </div>
         </main>

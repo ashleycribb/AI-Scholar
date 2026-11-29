@@ -1,9 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import type { AnalysisResult, ResearchPaper } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import type { AnalysisResult, PublicationYearData, ResearchPaper } from '../types';
 import { PublicationYearChart } from './PublicationYearChart';
 import { TopAuthorsChart } from './TopAuthorsChart';
 import { FormattedSummary } from './FormattedSummary';
-import { SparklesIcon, ThumbsUp, MessageSquare, ThumbsDown, ShieldCheck, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
+import { SparklesIcon, ThumbsUp, MessageSquare, ThumbsDown, ShieldCheck, ChevronDown, ChevronUp, RefreshCw, BookOpen, Database, Quote, Calendar } from 'lucide-react';
 
 interface SearchResultsAnalysisProps {
   analysis: AnalysisResult | null;
@@ -12,6 +12,7 @@ interface SearchResultsAnalysisProps {
   isAnalysisLoading: boolean;
   papers: ResearchPaper[];
   onRetrySynthesis?: () => void;
+  scopeLabel?: string;
 }
 
 export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
@@ -20,7 +21,8 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
     isSummaryLoading,
     isAnalysisLoading,
     papers,
-    onRetrySynthesis
+    onRetrySynthesis,
+    scopeLabel
 }) => {
     const [isSummaryExpanded, setIsSummaryExpanded] = useState(true);
     const [isSciteExpanded, setIsSciteExpanded] = useState(false);
@@ -39,7 +41,7 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
         return () => clearTimeout(timer);
     }, [isSummaryLoading]);
 
-    const sciteAggregate = React.useMemo(() => {
+    const sciteAggregate = useMemo(() => {
         const tallies = papers.map(p => p.sciteTally).filter(Boolean);
         if (tallies.length === 0) return null;
         
@@ -51,6 +53,83 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
         }), { supporting: 0, mentioning: 0, contrasting: 0, total: 0 });
     }, [papers]);
 
+    const bibliometrics = useMemo(() => {
+        const totalPapers = papers.length;
+        const totalCitations = papers.reduce((sum, p) => sum + (p.citations || 0), 0);
+        const avgCitations = totalPapers > 0 ? Math.round((totalCitations / totalPapers) * 10) / 10 : 0;
+        const maxCitations = totalPapers > 0 ? Math.max(...papers.map(p => p.citations || 0)) : 0;
+
+        const years = papers
+            .map(p => p.year)
+            .filter((y): y is number => typeof y === 'number' && Number.isFinite(y) && y > 0);
+        const minYear = years.length > 0 ? Math.min(...years) : null;
+        const maxYear = years.length > 0 ? Math.max(...years) : null;
+        const yearRange = minYear && maxYear
+            ? (minYear === maxYear ? `${minYear}` : `${minYear} – ${maxYear}`)
+            : 'No year metadata';
+
+        const yearCounts = new Map<number, number>();
+        years.forEach(y => yearCounts.set(y, (yearCounts.get(y) || 0) + 1));
+        const fallbackPublicationYears: PublicationYearData = Array.from(yearCounts.entries())
+            .map(([year, count]) => ({ year, count }))
+            .sort((a, b) => a.year - b.year);
+
+        const sourceCounts = new Map<string, number>();
+        papers.forEach(p => {
+            if (p.enrichmentSource && p.enrichmentSource.trim()) {
+                const src = p.enrichmentSource.trim();
+                sourceCounts.set(src, (sourceCounts.get(src) || 0) + 1);
+            }
+            if (p.isInDoaj) {
+                sourceCounts.set('DOAJ', (sourceCounts.get('DOAJ') || 0) + 1);
+            }
+        });
+        const indexCoverage = Array.from(sourceCounts.entries())
+            .map(([source, count]) => ({ source, count }))
+            .sort((a, b) => b.count - a.count);
+
+        const venueMap = new Map<string, { venue: string; count: number; totalCitations: number }>();
+        papers.forEach(p => {
+            const venue = p.journal?.trim();
+            if (!venue) return;
+            const existing = venueMap.get(venue) || { venue, count: 0, totalCitations: 0 };
+            existing.count += 1;
+            existing.totalCitations += p.citations || 0;
+            venueMap.set(venue, existing);
+        });
+        const topVenues = Array.from(venueMap.values())
+            .sort((a, b) => b.count - a.count || b.totalCitations - a.totalCitations)
+            .slice(0, 6);
+
+        const doiCount = papers.filter(p => Boolean(p.doi?.trim())).length;
+        const retractedCount = papers.filter(p => Boolean(p.isRetracted)).length;
+        const openAccessCount = papers.filter(p => Boolean(p.isOpenAccess)).length;
+
+        return {
+            totalPapers,
+            totalCitations,
+            avgCitations,
+            maxCitations,
+            yearRange,
+            datedCount: years.length,
+            fallbackPublicationYears,
+            indexCoverage,
+            topVenues,
+            uniqueVenueCount: venueMap.size,
+            doiCount,
+            retractedCount,
+            openAccessCount
+        };
+    }, [papers]);
+
+    const publicationYearsData = (analysis?.publicationYears && analysis.publicationYears.length > 0)
+        ? analysis.publicationYears
+        : bibliometrics.fallbackPublicationYears;
+
+    const hasBibliometricContent = isAnalysisLoading
+        || papers.length > 0
+        || (analysis && ((analysis.publicationYears?.length > 0) || (analysis.topAuthors?.length > 0)));
+
   return (
     <div className="space-y-6">
         {/* AI Summary Section */}
@@ -59,11 +138,16 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
                 onClick={() => setIsSummaryExpanded(!isSummaryExpanded)}
                 className="flex items-center justify-between w-full text-left font-semibold focus:outline-none"
             >
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                     <SparklesIcon className="w-5 h-5 text-indigo-600" />
                     <h3 className="text-sm font-extrabold uppercase tracking-widest text-slate-900">Search Intelligence</h3>
+                    {scopeLabel && (
+                        <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[9px] font-bold uppercase tracking-wider rounded-md border border-slate-200">
+                            {scopeLabel}
+                        </span>
+                    )}
                     {analysis?.domain && analysis.domain !== 'all' && (
-                        <span className="ml-2 px-2 py-0.5 bg-indigo-50 text-indigo-600 text-[9px] font-black uppercase tracking-widest rounded-md border border-indigo-100 italic">
+                        <span className="px-2 py-0.5 bg-indigo-50 text-indigo-600 text-[9px] font-black uppercase tracking-widest rounded-md border border-indigo-100 italic">
                             {analysis.domain.replace('_', ' ')}
                         </span>
                     )}
@@ -106,12 +190,47 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
                                 </div>
                             </div>
                         )
-                    ) : summary && (
-                        <div className="bg-white border border-slate-200 p-6 rounded-2xl shadow-sm relative overflow-hidden group">
-                            <div className="absolute top-0 left-0 w-1 h-full bg-slate-900"></div>
-                            <div className="prose prose-slate prose-sm max-w-none">
-                                <FormattedSummary text={summary} />
+                    ) : summary ? (
+                        <div className="space-y-4">
+                            <div className="bg-white border border-slate-200 p-6 rounded-2xl shadow-sm relative overflow-hidden group">
+                                <div className="absolute top-0 left-0 w-1 h-full bg-slate-900"></div>
+                                <div className="prose prose-slate prose-sm max-w-none">
+                                    <FormattedSummary text={summary} />
+                                </div>
                             </div>
+                            {bibliometrics.totalPapers > 0 && (
+                                <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 bg-slate-50 border border-slate-200/80 rounded-xl px-4 py-2.5">
+                                    <span className="font-semibold text-slate-800">Citation &amp; Metadata Validity:</span>
+                                    <span>{bibliometrics.doiCount}/{bibliometrics.totalPapers} DOI-verified</span>
+                                    <span className="text-slate-300">•</span>
+                                    <span>{bibliometrics.openAccessCount}/{bibliometrics.totalPapers} Open Access</span>
+                                    <span className="text-slate-300">•</span>
+                                    <span className={bibliometrics.retractedCount > 0 ? 'text-rose-600 font-semibold' : 'text-emerald-700 font-medium'}>
+                                        {bibliometrics.retractedCount > 0 ? `${bibliometrics.retractedCount} retracted flagged` : '0 retractions flagged'}
+                                    </span>
+                                </div>
+                            )}
+                        </div>
+                    ) : (
+                        <div className="bg-slate-50 border border-slate-200/80 p-5 rounded-xl flex items-center justify-between gap-4 flex-wrap">
+                            <div className="space-y-0.5">
+                                <p className="text-xs font-semibold text-slate-800">AI Synthesis Not Yet Generated</p>
+                                <p className="text-xs text-slate-500">
+                                    {bibliometrics.totalPapers > 0
+                                        ? `Synthesize key findings across ${bibliometrics.totalPapers} ${bibliometrics.totalPapers === 1 ? 'paper' : 'papers'}.`
+                                        : 'Stage papers to generate an AI synthesis.'}
+                                </p>
+                            </div>
+                            {onRetrySynthesis && bibliometrics.totalPapers > 0 && (
+                                <button
+                                    type="button"
+                                    onClick={onRetrySynthesis}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors"
+                                >
+                                    <RefreshCw className="w-3.5 h-3.5" />
+                                    <span>Generate Synthesis</span>
+                                </button>
+                            )}
                         </div>
                     )}
                 </div>
@@ -235,7 +354,7 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
         )}
         
         {/* Bibliometric Insights Section */}
-        {(isAnalysisLoading || (analysis && ((analysis.publicationYears?.length > 0) || (analysis.topAuthors?.length > 0)))) && (
+        {hasBibliometricContent && (
             <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm transition-all">
                 <button
                     onClick={() => setIsBibliometricExpanded(!isBibliometricExpanded)}
@@ -257,17 +376,112 @@ export const SearchResultsAnalysis: React.FC<SearchResultsAnalysisProps> = ({
                                 <div className="h-32 bg-slate-50 rounded-xl"></div>
                                 <div className="h-32 bg-slate-50 rounded-xl"></div>
                             </div>
-                        ) : analysis && (
-                            <div className="space-y-8 bg-white border border-slate-200 p-6 rounded-2xl shadow-sm">
-                                <div className="space-y-4">
-                                    <h4 className="text-sm font-bold text-slate-900 font-bold">Publication Velocity</h4>
-                                    <PublicationYearChart data={analysis.publicationYears} />
+                        ) : (
+                            <div className="space-y-6 bg-white border border-slate-200 p-6 rounded-2xl shadow-sm">
+                                {/* Dynamic Metadata Summary Cards */}
+                                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                                    <div className="p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
+                                        <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                            <Calendar className="w-3.5 h-3.5 text-indigo-500" />
+                                            <span>Publication Years</span>
+                                        </div>
+                                        <p className="text-lg font-bold text-slate-900">{bibliometrics.yearRange}</p>
+                                        <span className="text-[11px] text-slate-500">
+                                            {bibliometrics.datedCount} of {bibliometrics.totalPapers} dated
+                                        </span>
+                                    </div>
+
+                                    <div className="p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
+                                        <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                            <Database className="w-3.5 h-3.5 text-emerald-600" />
+                                            <span>Index Coverage</span>
+                                        </div>
+                                        <p className="text-lg font-bold text-slate-900">
+                                            {bibliometrics.indexCoverage.length} {bibliometrics.indexCoverage.length === 1 ? 'Index' : 'Indices'}
+                                        </p>
+                                        <span className="text-[11px] text-slate-500 truncate block">
+                                            {bibliometrics.indexCoverage.length > 0
+                                                ? bibliometrics.indexCoverage.map(i => i.source).slice(0, 2).join(', ')
+                                                : 'No source tags'}
+                                        </span>
+                                    </div>
+
+                                    <div className="p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
+                                        <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                            <BookOpen className="w-3.5 h-3.5 text-amber-600" />
+                                            <span>Top Venues</span>
+                                        </div>
+                                        <p className="text-lg font-bold text-slate-900">
+                                            {bibliometrics.uniqueVenueCount} {bibliometrics.uniqueVenueCount === 1 ? 'Venue' : 'Venues'}
+                                        </p>
+                                        <span className="text-[11px] text-slate-500 truncate block" title={bibliometrics.topVenues[0]?.venue}>
+                                            {bibliometrics.topVenues[0]?.venue || 'No venue metadata'}
+                                        </span>
+                                    </div>
+
+                                    <div className="p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">
+                                        <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                            <Quote className="w-3.5 h-3.5 text-slate-600" />
+                                            <span>Citation Counts</span>
+                                        </div>
+                                        <p className="text-lg font-bold text-slate-900">{bibliometrics.totalCitations.toLocaleString()}</p>
+                                        <span className="text-[11px] text-slate-500">
+                                            Avg {bibliometrics.avgCitations} • Max {bibliometrics.maxCitations.toLocaleString()}
+                                        </span>
+                                    </div>
+                                </div>
+
+                                {/* Index Coverage & Top Venues Breakdown */}
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                                    <div className="p-4 bg-slate-50/70 border border-slate-200/80 rounded-xl space-y-2.5">
+                                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700">Index &amp; Source Distribution</h4>
+                                        {bibliometrics.indexCoverage.length > 0 ? (
+                                            <div className="flex flex-wrap gap-2">
+                                                {bibliometrics.indexCoverage.map(({ source, count }) => (
+                                                    <span
+                                                        key={source}
+                                                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700"
+                                                    >
+                                                        <span>{source}</span>
+                                                        <span className="px-1.5 py-0.2 rounded bg-slate-100 text-[10px] font-bold text-slate-600">{count}</span>
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        ) : (
+                                            <p className="text-xs text-slate-400 italic">No index source metadata recorded for these papers.</p>
+                                        )}
+                                    </div>
+
+                                    <div className="p-4 bg-slate-50/70 border border-slate-200/80 rounded-xl space-y-2.5">
+                                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700">Top Publication Venues</h4>
+                                        {bibliometrics.topVenues.length > 0 ? (
+                                            <ul className="space-y-1.5">
+                                                {bibliometrics.topVenues.map(({ venue, count, totalCitations }) => (
+                                                    <li key={venue} className="flex items-center justify-between gap-2 text-xs">
+                                                        <span className="text-slate-700 font-medium truncate" title={venue}>{venue}</span>
+                                                        <span className="text-slate-500 shrink-0 font-mono text-[11px]">
+                                                            {count} {count === 1 ? 'paper' : 'papers'} • {totalCitations.toLocaleString()} cit.
+                                                        </span>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        ) : (
+                                            <p className="text-xs text-slate-400 italic">No journal or venue metadata recorded for these papers.</p>
+                                        )}
+                                    </div>
+                                </div>
+
+                                <div className="pt-4 border-t border-slate-100 space-y-4">
+                                    <h4 className="text-sm font-bold text-slate-900">Publication Velocity</h4>
+                                    <PublicationYearChart data={publicationYearsData} />
                                 </div>
                                 
-                                <div className="pt-6 border-t border-slate-100 space-y-4">
-                                    <h4 className="text-sm font-bold text-slate-900 font-bold">Prominent Contributors</h4>
-                                    <TopAuthorsChart data={analysis.topAuthors} />
-                                </div>
+                                {analysis?.topAuthors && (
+                                    <div className="pt-6 border-t border-slate-100 space-y-4">
+                                        <h4 className="text-sm font-bold text-slate-900">Prominent Contributors</h4>
+                                        <TopAuthorsChart data={analysis.topAuthors} />
+                                    </div>
+                                )}
                             </div>
                         )}
                     </div>

@@ -35,14 +35,20 @@ import {
     FileSpreadsheet,
     Users,
     Award,
-    FileCode
+    FileCode,
+    BarChart3
 } from 'lucide-react';
-import type { ResearchPaper } from '../types';
+import type { AnalysisResult, ModelDefinition, ResearchPaper, SummaryLength, SummaryStyle } from '../types';
+import * as apiService from '../services/apiService';
 import { checkS3ALocalHealth } from '../services/s3aBridgeService';
 import { emitStatement } from '../services/s3aWasmService';
+import { recordAgentStatement, generateSessionUuid } from '../services/lrsService';
+import { trackExplorerPrompt, trackExplorerAiResponse } from '../services/explorerTrackingService';
 import { SourceCheckBadge } from './SourceCheckBadge';
+import { SearchResultsAnalysis } from './SearchResultsAnalysis';
+import { FormattedReport } from './FormattedReport';
 
-export type WorkspaceTab = 'overview' | 'papers' | 'evidence' | 'notes' | 'ai-assistant' | 'snapshots';
+export type WorkspaceTab = 'overview' | 'papers' | 'analytics' | 'evidence' | 'notes' | 'ai-assistant' | 'snapshots';
 export type EvidenceSubTab = 'matrix' | 'claims' | 'pdf_claims' | 'collaboration' | 'protocol';
 
 interface ResearcherWorkspaceProps {
@@ -51,10 +57,21 @@ interface ResearcherWorkspaceProps {
     onSelectPaper: (paper: ResearchPaper) => void;
     onOpenSnapshotDialog: () => void;
     onNavigateToSearch: () => void;
+    onNavigateToResults?: () => void;
     searchQuery?: string;
     activeSearchSources?: string[];
     onCitePaper?: (paper: ResearchPaper) => void;
     projectName?: string;
+    searchResults?: ResearchPaper[];
+    searchAnalysis?: AnalysisResult | null;
+    searchSummary?: string;
+    isSearchAnalysisLoading?: boolean;
+    isSearchSummaryLoading?: boolean;
+    summaryLength?: SummaryLength;
+    summaryStyle?: SummaryStyle;
+    selectedDomain?: string;
+    onRetrySearchSynthesis?: () => void;
+    model?: ModelDefinition;
 }
 
 export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
@@ -63,15 +80,87 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
     onSelectPaper,
     onOpenSnapshotDialog,
     onNavigateToSearch,
+    onNavigateToResults,
     searchQuery = '',
     activeSearchSources = ['OpenAlex', 'Semantic Scholar', 'Crossref'],
     onCitePaper,
-    projectName = 'Doctoral Dissertation'
+    projectName = 'Doctoral Dissertation',
+    searchResults = [],
+    searchAnalysis = null,
+    searchSummary = '',
+    isSearchAnalysisLoading = false,
+    isSearchSummaryLoading = false,
+    summaryLength = 'medium',
+    summaryStyle = 'paragraph',
+    selectedDomain,
+    onRetrySearchSynthesis,
+    model
 }) => {
     const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
+    const [analyticsScope, setAnalyticsScope] = useState<'staged' | 'search'>('staged');
     const [evidenceSubTab, setEvidenceSubTab] = useState<EvidenceSubTab>('matrix');
     const [searchTerm, setSearchTerm] = useState('');
     const [selectedStudyFilter, setSelectedStudyFilter] = useState<string>('all');
+
+    // Dynamic analysis & synthesis for staged workspace papers
+    const [stagedAnalysis, setStagedAnalysis] = useState<AnalysisResult | null>(null);
+    const [isStagedAnalysisLoading, setIsStagedAnalysisLoading] = useState(false);
+    const [stagedSummary, setStagedSummary] = useState('');
+    const [isStagedSummaryLoading, setIsStagedSummaryLoading] = useState(false);
+    const [summarizedSignature, setSummarizedSignature] = useState('');
+
+    const stagedPaperSignature = useMemo(
+        () => `${papers.map(p => p.id).join('|')}::${summaryLength}::${summaryStyle}`,
+        [papers, summaryLength, summaryStyle]
+    );
+
+    useEffect(() => {
+        if (papers.length === 0) {
+            setStagedAnalysis(null);
+            setIsStagedAnalysisLoading(false);
+            setStagedSummary('');
+            setSummarizedSignature('');
+            return;
+        }
+        let cancelled = false;
+        setIsStagedAnalysisLoading(true);
+        apiService.analyzePapers(papers, selectedDomain)
+            .then(res => {
+                if (!cancelled) setStagedAnalysis(res);
+            })
+            .catch(() => {
+                if (!cancelled) setStagedAnalysis(null);
+            })
+            .finally(() => {
+                if (!cancelled) setIsStagedAnalysisLoading(false);
+            });
+        return () => { cancelled = true; };
+    }, [papers, selectedDomain]);
+
+    const handleGenerateStagedSynthesis = React.useCallback(() => {
+        if (papers.length === 0) return;
+        setIsStagedSummaryLoading(true);
+        setSummarizedSignature(stagedPaperSignature);
+        apiService.generateSummary(papers.slice(0, 10), summaryLength, summaryStyle)
+            .then(setStagedSummary)
+            .catch(err => {
+                console.error('Failed to synthesize staged papers:', err);
+                setStagedSummary('Failed to generate synthesis for staged papers.');
+            })
+            .finally(() => setIsStagedSummaryLoading(false));
+    }, [papers, stagedPaperSignature, summaryLength, summaryStyle]);
+
+    useEffect(() => {
+        if (
+            activeTab === 'analytics' &&
+            analyticsScope === 'staged' &&
+            papers.length > 0 &&
+            stagedPaperSignature !== summarizedSignature &&
+            !isStagedSummaryLoading
+        ) {
+            handleGenerateStagedSynthesis();
+        }
+    }, [activeTab, analyticsScope, papers.length, stagedPaperSignature, summarizedSignature, isStagedSummaryLoading, handleGenerateStagedSynthesis]);
     
     // S3A Local Lab Bridge health status
     const [isS3AOnline, setIsS3AOnline] = useState<boolean>(false);
@@ -203,17 +292,26 @@ export const ResearcherWorkspace: React.FC<ResearcherWorkspaceProps> = ({
         const total = papers.length;
         const openAccessCount = papers.filter(p => p.isOpenAccess).length;
         const totalCitations = papers.reduce((sum, p) => sum + (p.citations || 0), 0);
-        const years = papers.map(p => p.year).filter(Boolean) as number[];
+        const years = papers.map(p => p.year).filter((y): y is number => typeof y === 'number' && Number.isFinite(y) && y > 0);
         const minYear = years.length > 0 ? Math.min(...years) : null;
         const maxYear = years.length > 0 ? Math.max(...years) : null;
-        const yearRange = minYear && maxYear ? (minYear === maxYear ? `${minYear}` : `${minYear} – ${maxYear}`) : 'Various';
+        const yearRange = minYear && maxYear
+            ? (minYear === maxYear ? `${minYear}` : `${minYear} – ${maxYear}`)
+            : (total === 0 ? '—' : 'No dates');
+
+        const sourceSet = new Set<string>();
+        papers.forEach(p => {
+            if (p.enrichmentSource?.trim()) sourceSet.add(p.enrichmentSource.trim());
+            if (p.isInDoaj) sourceSet.add('DOAJ');
+        });
 
         return {
             total,
             openAccessCount,
             openAccessPercent: total > 0 ? Math.round((openAccessCount / total) * 100) : 0,
             totalCitations,
-            yearRange
+            yearRange,
+            indexedSources: Array.from(sourceSet)
         };
     }, [papers]);
 
@@ -364,67 +462,151 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
         URL.revokeObjectURL(url);
     };
 
-    const handleSendAssistantMessage = (customPrompt?: string) => {
-        const promptToSend = customPrompt || assistantInput;
-        if (!promptToSend.trim() || isAssistantResponding) return;
+    const handleSendAssistantMessage = async (customPrompt?: string) => {
+        const promptToSend = (customPrompt || assistantInput).trim();
+        if (!promptToSend || isAssistantResponding) return;
+
+        const sessionUuid = generateSessionUuid('workspace-assistant');
+        const modelId = model?.id || 'gemini-2.5-flash';
+        const modelLabel = model?.name || modelId;
 
         // Emit xAPI statement for AI question asked (actor: human)
         emitStatement('asked', {
             id: `urn:ai:prompt:${Date.now()}`,
             name: `AI Question: "${promptToSend.slice(0, 80)}"`,
             type: 'ai-prompt'
-        }, { actor: 'human', prompt: promptToSend }).catch(() => {});
+        }, { actor: 'human', prompt: promptToSend, stagedCount: papers.length }).catch(() => {});
 
         const newMessages = [...assistantMessages, { role: 'user' as const, text: promptToSend }];
         setAssistantMessages(newMessages);
         setAssistantInput('');
+
+        if (papers.length === 0) {
+            setAssistantMessages(prev => [
+                ...prev,
+                {
+                    role: 'assistant',
+                    text: 'Your workspace currently has **0 staged papers**. Stage candidate works from Search Results so I can synthesize themes, compare study designs, and cite your selected literature.'
+                }
+            ]);
+            return;
+        }
+
         setIsAssistantResponding(true);
+        let explorerPromptId = '';
+        try {
+            explorerPromptId = await trackExplorerPrompt(promptToSend, 'workspace-assistant', modelLabel);
+        } catch {
+            // Non-blocking telemetry
+        }
 
-        setTimeout(() => {
-            // Context-grounded response citing workspace papers
-            let responseText = '';
-            const citationsList: string[] = [];
-
-            const getFirstAuthor = (p?: ResearchPaper | null): string => {
-                if (!p) return 'Author';
-                if (typeof p.authors === 'string' && p.authors) {
-                    return p.authors.split(',')[0].trim();
-                }
-                if (Array.isArray(p.authors) && p.authors.length > 0) {
-                    return String(p.authors[0]).trim();
-                }
-                if (p.authorList && p.authorList.length > 0) {
-                    return p.authorList[0].name.trim();
-                }
-                return 'Scholarly Author';
-            };
-
-            if (papers.length === 0) {
-                responseText = "Your workspace currently has no selected papers. To synthesize evidence or generate literature review sections, search for literature and save candidate papers to your workspace.";
-            } else if (promptToSend.toLowerCase().includes('limitation') || promptToSend.toLowerCase().includes('gap')) {
-                const samplePaper = papers[0];
-                citationsList.push(`${getFirstAuthor(samplePaper)} et al. (${samplePaper.year || 'n.d.'})`);
-                responseText = `Across your selected corpus of ${papers.length} works, several recurrent methodological boundaries emerge:\n\n1. **Sample & Context Generalizability**: Studies such as ${getFirstAuthor(samplePaper)} et al. (${samplePaper.year || 'n.d.'}) note constraints in demographic diversity and ecological validity across longitudinal settings.\n2. **Measurement Variances**: Discrepancies exist between self-reported indicators and instrumented behavioral tracking.\n3. **Longitudinal Confirmation**: While initial empirical findings are robust, replication across secondary academic datasets remains an open research opportunity.`;
-            } else if (promptToSend.toLowerCase().includes('paragraph') || promptToSend.toLowerCase().includes('draft') || promptToSend.toLowerCase().includes('review')) {
-                const p1 = papers[0];
-                const p2 = papers.length > 1 ? papers[1] : papers[0];
-                citationsList.push(`${getFirstAuthor(p1)} (${p1.year || 'n.d.'})`, `${getFirstAuthor(p2)} (${p2.year || 'n.d.'})`);
-                responseText = `**Draft Literature Review Paragraph**:\n\nRecent scholarly inquiry underscores significant empirical dynamics within this domain. As demonstrated by ${getFirstAuthor(p1)} et al. (${p1.year || 'n.d.'}), theoretical frameworks must account for both institutional context and systematic operational variables. Furthermore, corroborating research by ${getFirstAuthor(p2)} et al. (${p2.year || 'n.d.'}) reveals that when these criteria are rigorously evaluated, downstream outcomes exhibit measurable stabilization. Synthesizing these perspectives highlights a cohesive trajectory toward reproducible evidence standards.`;
-            } else {
-                const citedAuthors = papers.slice(0, 3).map(p => `${getFirstAuthor(p)} (${p.year || 'n.d.'})`);
-                citationsList.push(...citedAuthors);
-                responseText = `Based on your ${papers.length} selected works (${citedAuthors.join(', ')}):\n\n- **Primary Consensus**: The literature consistently emphasizes empirical rigor, systematic inclusion protocols, and cross-dataset validation.\n- **Theoretical Alignment**: Authors converge on structured methodological reporting to ensure replicability across independent laboratory environments.\n- **Actionable Next Step**: Review the Comparative Evidence Matrix to contrast specific study designs and sample sizes before packaging your discovery snapshot.`;
+        const getFirstAuthor = (p: ResearchPaper): string => {
+            if (typeof p.authors === 'string' && p.authors.trim()) {
+                return p.authors.split(',')[0].trim();
             }
+            if (Array.isArray(p.authors) && p.authors.length > 0) {
+                return String(p.authors[0]).trim();
+            }
+            if (p.authorList && p.authorList.length > 0) {
+                return p.authorList[0].name.trim();
+            }
+            return 'Author';
+        };
 
-            // NOTE: this reply is a timer-driven template, not AI output. It is intentionally NOT logged
-            // as an AI trace (no 'ai-answered' statement). The researcher's own question is still logged above.
+        try {
+            const history = assistantMessages
+                .slice(1)
+                .map(m => ({
+                    role: m.role === 'user' ? 'user' : 'model',
+                    parts: [{ text: m.text }]
+                }));
+
+            const chat = apiService.createWorkspaceChatSession(papers, modelId, history);
+            const groundedPrompt = [
+                searchQuery ? `Active Research Inquiry: "${searchQuery}"` : null,
+                `Staged Workspace Papers (${papers.length}):`,
+                `User Request: ${promptToSend}`,
+                '',
+                'Instructions: Ground every claim strictly in the provided staged papers. Use clear Markdown headings, bullet lists, and bold emphasis where helpful, and include inline author-year citations (e.g., Smith et al., 2023) for referenced works.'
+            ].filter(Boolean).join('\n');
+
+            const response = await chat.sendMessage({ message: groundedPrompt });
+            const responseText = response.text?.trim() || 'No response generated from the model.';
+
+            const lowerResponse = responseText.toLowerCase();
+            const matchedCitations = papers
+                .filter(p => {
+                    const lastName = getFirstAuthor(p).split(' ').pop()?.toLowerCase() || '';
+                    const yearStr = p.year ? String(p.year) : '';
+                    return (lastName.length > 2 && lowerResponse.includes(lastName))
+                        || (yearStr && lowerResponse.includes(yearStr))
+                        || lowerResponse.includes(p.title.slice(0, 24).toLowerCase());
+                })
+                .slice(0, 6)
+                .map(p => `${getFirstAuthor(p)} (${p.year || 'n.d.'})`);
+
+            const citationsList = matchedCitations.length > 0
+                ? matchedCitations
+                : papers.slice(0, 4).map(p => `${getFirstAuthor(p)} (${p.year || 'n.d.'})`);
+
+            // Log real AI trace events (xAPI + LRS)
+            emitStatement('ai-answered', {
+                id: `urn:ai:response:${sessionUuid}`,
+                name: `Workspace Assistant Response (${papers.length} works)`,
+                type: 'ai-response'
+            }, {
+                actor: 'agent',
+                agentSlug: 'workspace-assistant',
+                model: modelLabel,
+                stagedCount: papers.length,
+                responsePreview: responseText.slice(0, 200)
+            }).catch(() => {});
+
+            recordAgentStatement(
+                'Scholar Explorer Assistant',
+                sessionUuid,
+                '/ontologies/agent_traceability.owl#responded',
+                'Generated Grounded Literature Synthesis',
+                `urn:workspace:assistant:${sessionUuid}`,
+                `Answered "${promptToSend.slice(0, 80)}" across ${papers.length} staged papers`,
+                {
+                    model: modelLabel,
+                    paperCount: papers.length,
+                    paperIds: papers.map(p => p.id),
+                    responseLength: responseText.length
+                }
+            );
+
+            if (explorerPromptId) {
+                trackExplorerAiResponse({
+                    promptedStatementId: explorerPromptId,
+                    aiAnswerText: responseText,
+                    agentSlug: 'workspace-assistant',
+                    action: 'summarized',
+                    sources: citationsList
+                }).catch(() => {});
+            }
 
             setAssistantMessages(prev => [
                 ...prev,
-                { role: 'assistant', text: responseText, citations: citationsList.length > 0 ? citationsList : undefined }
+                {
+                    role: 'assistant',
+                    text: responseText,
+                    citations: citationsList
+                }
             ]);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to reach AI assistant.';
+            setAssistantMessages(prev => [
+                ...prev,
+                {
+                    role: 'assistant',
+                    text: `**Assistant Error**: ${msg}\n\nPlease check your API configuration or try again.`
+                }
+            ]);
+        } finally {
             setIsAssistantResponding(false);
-        }, 600);
+        }
     };
 
     return (
@@ -520,6 +702,21 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                 {papers.length}
                             </span>
                         )}
+                    </button>
+
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === 'analytics'}
+                        onClick={() => setActiveTab('analytics')}
+                        className={`inline-flex items-center gap-2 px-3 py-2 text-xs rounded-t-lg border-b-2 transition-all ${
+                            activeTab === 'analytics'
+                                ? 'border-slate-900 text-slate-900 font-semibold bg-white'
+                                : 'border-transparent text-slate-500 hover:text-slate-900 hover:bg-slate-50 font-medium'
+                        }`}
+                    >
+                        <BarChart3 className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Analytics</span>
                     </button>
 
                     <button
@@ -643,7 +840,23 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                     </div>
 
                     {/* Quick Exploration Cards */}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div 
+                            onClick={() => setActiveTab('analytics')}
+                            className="p-4 bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl transition-all shadow-2xs cursor-pointer group space-y-2"
+                        >
+                            <div className="flex items-center justify-between">
+                                <span className="p-2 rounded-lg bg-indigo-50 text-indigo-700 group-hover:bg-indigo-600 group-hover:text-white transition-colors">
+                                    <BarChart3 className="w-4 h-4" />
+                                </span>
+                                <ArrowRight className="w-4 h-4 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
+                            </div>
+                            <h3 className="text-sm font-semibold text-slate-900">Verification &amp; Analytics</h3>
+                            <p className="text-xs text-slate-500 leading-relaxed">
+                                Inspect synthesis, citation validity, thematic clusters, and bibliometrics for staged works.
+                            </p>
+                        </div>
+
                         <div 
                             onClick={() => setActiveTab('evidence')}
                             className="p-4 bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl transition-all shadow-2xs cursor-pointer group space-y-2"
@@ -694,6 +907,112 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                     </div>
                 </div>
             )}
+
+            {/* TAB 1B: ANALYTICS & VERIFICATION */}
+            {activeTab === 'analytics' && (() => {
+                const canCompareSearch = searchResults.length > 0;
+                const effectiveScope = analyticsScope === 'search' && canCompareSearch ? 'search' : 'staged';
+                const activeScopePapers = effectiveScope === 'search' ? searchResults : papers;
+                const activeScopeAnalysis = effectiveScope === 'search' ? searchAnalysis : stagedAnalysis;
+                const activeScopeSummary = effectiveScope === 'search' ? searchSummary : stagedSummary;
+                const activeScopeAnalysisLoading = effectiveScope === 'search' ? isSearchAnalysisLoading : isStagedAnalysisLoading;
+                const activeScopeSummaryLoading = effectiveScope === 'search' ? isSearchSummaryLoading : isStagedSummaryLoading;
+                const activeRetrySynthesis = effectiveScope === 'search' ? onRetrySearchSynthesis : handleGenerateStagedSynthesis;
+
+                return (
+                    <div className="space-y-6">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white border border-slate-200/80 rounded-2xl p-5 shadow-2xs">
+                            <div className="space-y-1">
+                                <h3 className="text-lg font-bold tracking-tight text-slate-900">
+                                    AI Verification &amp; Search Analytics
+                                </h3>
+                                <p className="text-xs text-slate-500 font-medium">
+                                    {effectiveScope === 'staged'
+                                        ? `Computed dynamically from ${papers.length} staged ${papers.length === 1 ? 'paper' : 'papers'} in your workspace.`
+                                        : `Comparing against all ${searchResults.length} papers from the current search result set.`}
+                                </p>
+                            </div>
+
+                            {canCompareSearch && (
+                                <div className="inline-flex items-center p-1 bg-slate-100 rounded-xl border border-slate-200/80 self-start sm:self-auto">
+                                    <button
+                                        type="button"
+                                        onClick={() => setAnalyticsScope('staged')}
+                                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                                            effectiveScope === 'staged'
+                                                ? 'bg-white text-slate-900 shadow-2xs'
+                                                : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                    >
+                                        Staged ({papers.length})
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setAnalyticsScope('search')}
+                                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                                            effectiveScope === 'search'
+                                                ? 'bg-white text-slate-900 shadow-2xs'
+                                                : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                    >
+                                        Search Results ({searchResults.length})
+                                    </button>
+                                </div>
+                            )}
+                        </div>
+
+                        {activeScopePapers.length === 0 ? (
+                            <div className="text-center py-16 px-6 bg-white border border-dashed border-slate-300 rounded-2xl space-y-4">
+                                <BarChart3 className="w-11 h-11 text-slate-300 mx-auto" />
+                                <div className="space-y-1 max-w-md mx-auto">
+                                    <h4 className="text-base font-bold text-slate-800">No papers staged for analytics</h4>
+                                    <p className="text-xs text-slate-500 leading-relaxed">
+                                        Stage papers from Search Results into your workspace to compute Search Intelligence, Thematic Landscape clusters, citation validity, and Bibliometric Data.
+                                    </p>
+                                </div>
+                                <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
+                                    {onNavigateToResults ? (
+                                        <button
+                                            type="button"
+                                            onClick={onNavigateToResults}
+                                            className="px-4 py-2 text-xs font-semibold rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                                        >
+                                            Browse Search Results ({searchResults.length})
+                                        </button>
+                                    ) : (
+                                        <button
+                                            type="button"
+                                            onClick={onNavigateToSearch}
+                                            className="px-4 py-2 text-xs font-semibold rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                                        >
+                                            Go to Search
+                                        </button>
+                                    )}
+                                    {canCompareSearch && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setAnalyticsScope('search')}
+                                            className="px-4 py-2 text-xs font-semibold rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
+                                        >
+                                            Inspect Full Search Results ({searchResults.length})
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        ) : (
+                            <SearchResultsAnalysis
+                                analysis={activeScopeAnalysis}
+                                summary={activeScopeSummary}
+                                isSummaryLoading={activeScopeSummaryLoading}
+                                isAnalysisLoading={activeScopeAnalysisLoading}
+                                papers={activeScopePapers}
+                                onRetrySynthesis={activeRetrySynthesis}
+                                scopeLabel={effectiveScope === 'staged' ? `Staged Workspace (${papers.length})` : `Search Results (${searchResults.length})`}
+                            />
+                        )}
+                    </div>
+                );
+            })()}
 
             {/* TAB 2: PAPERS */}
             {activeTab === 'papers' && (
@@ -1120,9 +1439,11 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                                         </p>
                                     </div>
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
-                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Active Indices</span>
-                                        <p className="text-xs font-semibold text-slate-800 mt-0.5">
-                                            {activeSearchSources.length} Indices
+                                        <span className="text-[10px] text-slate-400 font-medium uppercase">Index Coverage</span>
+                                        <p className="text-xs font-semibold text-slate-800 truncate mt-0.5" title={corpusMetrics.indexedSources.join(', ')}>
+                                            {corpusMetrics.indexedSources.length > 0
+                                                ? `${corpusMetrics.indexedSources.length} ${corpusMetrics.indexedSources.length === 1 ? 'Index' : 'Indices'} (${corpusMetrics.indexedSources.slice(0, 2).join(', ')})`
+                                                : `0 Indices (${activeSearchSources.length} configured)`}
                                         </p>
                                     </div>
                                     <div className="p-3 bg-white border border-slate-200/80 rounded-lg">
@@ -1455,16 +1776,18 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
             {/* TAB 5: RESEARCH ASSISTANT */}
             {activeTab === 'ai-assistant' && (
                 <div className="space-y-4">
-                    <div className="p-4 bg-white border border-slate-200/80 rounded-xl space-y-1">
-                        <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                            <Sparkles className="w-4 h-4 text-indigo-600" />
-                            Scholar Explorer Assistant
-                        </h3>
+                    <div className="p-4 bg-white border border-slate-200/80 rounded-xl space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                                <Sparkles className="w-4 h-4 text-indigo-600" />
+                                Scholar Explorer Assistant
+                            </h3>
+                            <span className="text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200/70 px-2.5 py-0.5 rounded-full">
+                                Grounded in {papers.length} staged {papers.length === 1 ? 'work' : 'works'}
+                            </span>
+                        </div>
                         <p className="text-xs text-slate-500">
-                            Context-aware academic collaborator analyzing your {papers.length} selected candidate {papers.length === 1 ? 'work' : 'works'}.
-                        </p>
-                        <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-2">
-                            Placeholder: replies below are fixed template text, not AI output. They are not recorded as AI traces.
+                            Context-aware literature collaborator synthesizing your staged papers{searchQuery ? ` for "${searchQuery}"` : ''}. All AI responses are traced in your session ledger.
                         </p>
                     </div>
 
@@ -1472,47 +1795,60 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                     <div className="flex flex-wrap gap-2">
                         <button
                             type="button"
-                            onClick={() => handleSendAssistantMessage("Synthesize the primary empirical findings across my workspace papers")}
-                            className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors shadow-2xs"
+                            disabled={isAssistantResponding}
+                            onClick={() => handleSendAssistantMessage("Synthesize key themes & consensus across my staged workspace papers, with inline citations.")}
+                            className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 transition-colors shadow-2xs"
                         >
-                            Synthesize empirical findings
+                            Synthesize key themes &amp; consensus
                         </button>
                         <button
                             type="button"
-                            onClick={() => handleSendAssistantMessage("What are the key methodological limitations or research gaps across these papers?")}
-                            className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors shadow-2xs"
+                            disabled={isAssistantResponding}
+                            onClick={() => handleSendAssistantMessage("Identify methodological gaps & contradictions across my staged papers, citing specific works.")}
+                            className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 transition-colors shadow-2xs"
                         >
-                            Identify methodological limitations
+                            Identify methodological gaps &amp; contradictions
                         </button>
                         <button
                             type="button"
-                            onClick={() => handleSendAssistantMessage("Draft a literature review paragraph citing my selected works")}
-                            className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors shadow-2xs"
+                            disabled={isAssistantResponding}
+                            onClick={() => handleSendAssistantMessage("Compare study designs & sample limitations across my staged papers.")}
+                            className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 transition-colors shadow-2xs"
                         >
-                            Draft literature review section
+                            Compare study designs &amp; sample limitations
+                        </button>
+                        <button
+                            type="button"
+                            disabled={isAssistantResponding}
+                            onClick={() => handleSendAssistantMessage("Draft a thematic literature review outline with citations grounded in my staged papers.")}
+                            className="text-xs px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 transition-colors shadow-2xs"
+                        >
+                            Draft a thematic literature review outline with citations
                         </button>
                     </div>
 
                     {/* Chat Messages */}
-                    <div className="border border-slate-200/80 rounded-xl bg-white p-4 space-y-4 min-h-[300px] max-h-[500px] overflow-y-auto">
+                    <div className="border border-slate-200/80 rounded-xl bg-white p-4 space-y-4 min-h-[300px] max-h-[540px] overflow-y-auto">
                         {assistantMessages.map((msg, idx) => (
                             <div 
                                 key={idx} 
                                 className={`flex flex-col space-y-1.5 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
                             >
                                 <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-1">
-                                    {msg.role === 'user' ? 'Researcher' : 'Placeholder reply (template text, not AI)'}
+                                    {msg.role === 'user' ? 'Researcher' : 'Scholar Explorer Assistant'}
                                 </span>
-                                <div className={`p-4 rounded-xl text-xs leading-relaxed max-w-2xl ${
-                                    msg.role === 'user'
-                                        ? 'bg-slate-900 text-white rounded-tr-xs'
-                                        : 'bg-slate-50 border border-slate-200 text-slate-800 rounded-tl-xs whitespace-pre-wrap'
-                                }`}>
-                                    {msg.text}
-                                </div>
+                                {msg.role === 'user' ? (
+                                    <div className="p-3.5 rounded-xl text-xs leading-relaxed max-w-2xl bg-slate-900 text-white rounded-tr-xs">
+                                        {msg.text}
+                                    </div>
+                                ) : (
+                                    <div className="p-4 rounded-xl text-xs leading-relaxed max-w-3xl w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-tl-xs">
+                                        <FormattedReport text={msg.text} showConfidenceLegend={false} />
+                                    </div>
+                                )}
                                 {msg.citations && msg.citations.length > 0 && (
                                     <div className="flex flex-wrap gap-1.5 pt-1 px-1">
-                                        <span className="text-[10px] text-slate-400 font-medium">Citations:</span>
+                                        <span className="text-[10px] text-slate-400 font-medium">Grounded Sources:</span>
                                         {msg.citations.map((c, ci) => (
                                             <span key={ci} className="text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-mono">
                                                 {c}
@@ -1524,9 +1860,9 @@ ${exportNotes.length > 0 ? exportNotes.map(n => `### [${n.tag}] ${n.author} (${n
                         ))}
 
                         {isAssistantResponding && (
-                            <div className="flex items-center gap-2 text-xs text-slate-400 py-2">
-                                <div className="w-3.5 h-3.5 border-2 border-slate-400 border-t-transparent rounded-full animate-spin" />
-                                <span>Preparing placeholder reply (not AI)...</span>
+                            <div className="flex items-center gap-2 text-xs text-indigo-600 py-2">
+                                <div className="w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+                                <span>Synthesizing across {papers.length} staged {papers.length === 1 ? 'paper' : 'papers'}...</span>
                             </div>
                         )}
                     </div>

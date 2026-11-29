@@ -36,7 +36,6 @@ import { ResearcherWorkspace } from './components/ResearcherWorkspace';
 import { ExportSnapshotModal } from './components/ExportSnapshotModal';
 import { ResultsDisplay } from './components/ResultsDisplay';
 import { PaperDetails } from './components/PaperDetails';
-import { SearchResultsAnalysis } from './components/SearchResultsAnalysis';
 import { LoginScreen } from './components/LoginScreen';
 import { ProxySettingsModal } from './components/ProxySettingsModal';
 import { ConnectionsDashboard } from './components/ConnectionsDashboard';
@@ -1682,23 +1681,6 @@ const App: React.FC = () => {
                                   onRetrySynthesis={handleRetrySynthesis}
                               />
 
-                              {/* Summary / Analysis Preview Banner (Collapsible Items Rendered Below Results) */}
-                              {(summary || isSummaryLoading || isAnalysisLoading || analysis) && (
-                                  <div className="space-y-4 pt-8 border-t border-slate-200">
-                                      <div className="flex flex-col gap-1">
-                                          <h3 className="text-xl font-bold tracking-tight text-slate-900">AI Verification & Search Analytics</h3>
-                                          <p className="text-xs text-slate-500 font-medium">Toggle these collapsible dimensions to inspect aggregate indexes, citation validity, and clusters.</p>
-                                      </div>
-                                      <SearchResultsAnalysis 
-                                          analysis={analysis} 
-                                          summary={summary} 
-                                          isSummaryLoading={isSummaryLoading} 
-                                          isAnalysisLoading={isAnalysisLoading}
-                                          papers={papers}
-                                          onRetrySynthesis={handleRetrySynthesis}
-                                      />
-                                  </div>
-                              )}
                           </div>
                       ) : (
                           <div className="text-center py-16 bg-white border border-dashed rounded-2xl">
@@ -1838,9 +1820,20 @@ const App: React.FC = () => {
                       }}
                       onOpenSnapshotDialog={() => setShowExportModal(true)}
                       onNavigateToSearch={() => setActiveNav('search')}
+                      onNavigateToResults={papers.length > 0 ? () => setActiveNav('results') : undefined}
                       searchQuery={query}
                       activeSearchSources={activeSearchSources.map(s => s.name)}
                       onCitePaper={handleCitePaper}
+                      searchResults={papers}
+                      searchAnalysis={analysis}
+                      searchSummary={summary}
+                      isSearchAnalysisLoading={isAnalysisLoading}
+                      isSearchSummaryLoading={isSummaryLoading}
+                      summaryLength={summaryLength}
+                      summaryStyle={summaryStyle}
+                      selectedDomain={currentSearchOptions.domain}
+                      onRetrySearchSynthesis={handleRetrySynthesis}
+                      model={selectedModel}
                   />
               );
 

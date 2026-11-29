@@ -59,14 +59,14 @@ export const generateBibTeX = (paper: ResearchPaper): string => {
 /**
  * Instant deterministic citation generator for zero-latency scholar copying.
  */
-export const formatInstantCitation = (paper: ResearchPaper, style: 'apa' | 'chicago' | 'mla' | 'harvard' | 'bibtex'): string => {
+export const formatInstantCitation = (paper: ResearchPaper, style: CitationStyle): string => {
     if (style === 'bibtex') {
         return generateBibTeX(paper);
     }
 
     const authors = (paper.authors || 'Unknown Author').trim();
     const year = paper.year || new Date().getFullYear();
-    const title = paper.title.trim().replace(/\.$/, '');
+    const title = (paper.title || 'Untitled').trim().replace(/\.$/, '');
     const venue = paper.journal || paper.enrichmentSource || 'Peer-Reviewed Literature';
     const doiUrl = paper.doi ? `https://doi.org/${paper.doi}` : (paper.sourceURL || '');
 
@@ -86,6 +86,14 @@ export const formatInstantCitation = (paper: ResearchPaper, style: 'apa' | 'chic
         case 'harvard':
             // Harvard: Author, Year. Title. Journal. Available at: URL.
             return `${authors}, ${year}. ${title}. ${venue}.${doiUrl ? ` Available at: ${doiUrl}` : ''}`;
+
+        case 'ieee':
+            // IEEE: Author, "Title," Journal, Year.
+            return `${authors}, "${title}," ${venue}, ${year}.${doiUrl ? ` ${doiUrl}` : ''}`;
+
+        case 'vancouver':
+            // Vancouver: Author. Title. Journal. Year.
+            return `${authors}. ${title}. ${venue}. ${year}.${doiUrl ? ` Available from: ${doiUrl}` : ''}`;
 
         default:
             return `${authors} (${year}). ${title}. ${venue}.`;
@@ -127,6 +135,16 @@ const getPaperCslData = async (paper: ResearchPaper, model: ModelDefinition): Pr
 };
 
 
+const withTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        promise.then(
+            val => { clearTimeout(timer); resolve(val); },
+            err => { clearTimeout(timer); reject(err); }
+        );
+    });
+};
+
 export const generateCitations = async (papers: ResearchPaper[], style: CitationStyle, model: ModelDefinition): Promise<string[]> => {
     if (style === 'bibtex') {
         return papers.map(generateBibTeX);
@@ -141,17 +159,31 @@ export const generateCitations = async (papers: ResearchPaper[], style: Citation
         vancouver: 'vancouver'
     };
 
-    const useAiFallback = async (paper: ResearchPaper): Promise<string> => {
-        return await geminiService.formatCitation(paper, style, model);
+    const useAiOrDeterministicFallback = async (paper: ResearchPaper): Promise<string> => {
+        try {
+            const formatted = await withTimeout(
+                geminiService.formatCitation(paper, style, model),
+                5000,
+                'AI citation formatting'
+            );
+            if (formatted && formatted.trim()) {
+                return formatted.trim();
+            }
+        } catch {
+            // Fall through to deterministic citation
+        }
+        return formatInstantCitation(paper, style);
     };
 
     try {
         const Cite = await getCiteConstructor();
-        if (!Cite) return await Promise.all(papers.map(p => useAiFallback(p)));
+        if (!Cite) {
+            return await Promise.all(papers.map(p => useAiOrDeterministicFallback(p)));
+        }
         
         const citations = await Promise.all(papers.map(async (paper) => {
             try {
-                const cslData = await getPaperCslData(paper, model);
+                const cslData = await withTimeout(getPaperCslData(paper, model), 4500, 'CSL metadata lookup');
                 try {
                     const cite = new Cite(cslData);
                     const output = cite.format('bibliography', {
@@ -160,18 +192,17 @@ export const generateCitations = async (papers: ResearchPaper[], style: Citation
                         lang: 'en-US'
                     });
                     return output.trim();
-                } catch (citeError) {
-                    return await useAiFallback(paper);
+                } catch {
+                    return await useAiOrDeterministicFallback(paper);
                 }
-            } catch (dataError) {
-                return await useAiFallback(paper);
+            } catch {
+                return await useAiOrDeterministicFallback(paper);
             }
         }));
         
         return citations;
-    } catch (error) {
-        // Only use basic formatting if AI also fails, but for now we trust AI fallback
-        return await Promise.all(papers.map(p => useAiFallback(p)));
+    } catch {
+        return await Promise.all(papers.map(p => useAiOrDeterministicFallback(p)));
     }
 };
 
