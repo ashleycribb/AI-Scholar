@@ -262,22 +262,21 @@ export const Header: React.FC<HeaderProps> = ({
 
                     {/* Export backup button (secondary to S3A LRS database of record) */}
                     {onOpenSnapshotModal && (
-                        <div className="hidden md:inline-flex items-center gap-1.5">
+                        <div className="hidden md:inline-flex items-center">
                             <button
                                 type="button"
                                 onClick={onOpenSnapshotModal}
                                 disabled={workspacePapersCount === 0}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-all whitespace-nowrap ${
+                                    workspacePapersCount > 0
+                                        ? 'bg-slate-900 hover:bg-slate-800 text-white shadow-2xs'
+                                        : 'bg-slate-100 text-slate-400 border border-slate-200/80 cursor-not-allowed'
+                                }`}
                                 title={workspacePapersCount === 0 ? "Stage at least one paper to export." : "Export offline backup (.s3a)"}
                             >
-                                <Download className="w-3.5 h-3.5 text-slate-500" />
+                                <Download className={`w-3.5 h-3.5 ${workspacePapersCount > 0 ? 'text-emerald-300' : 'text-slate-400'}`} />
                                 <span>Export backup</span>
                             </button>
-                            {workspacePapersCount === 0 && (
-                                <span className="hidden xl:inline text-[11px] text-slate-500 whitespace-nowrap">
-                                    Stage at least one paper to export.
-                                </span>
-                            )}
                         </div>
                     )}
 

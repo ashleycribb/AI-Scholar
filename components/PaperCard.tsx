@@ -91,6 +91,14 @@ export const PaperCard: React.FC<PaperCardProps> = ({ paper, isSelected, onSelec
                             New Release
                         </span>
                     )}
+                    {paper.registryStatus === 'verified' && (
+                        <span
+                            className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                            title={`Hydrated from Verified Registry (${paper.registrySource || 'Record of Truth'})`}
+                        >
+                            ✓ Registry Verified
+                        </span>
+                    )}
                     {paper.enrichmentSource && (
                         <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200/60">
                             {paper.enrichmentSource}

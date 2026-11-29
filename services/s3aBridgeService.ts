@@ -54,6 +54,49 @@ import type { S3AHealthResult, S3ASnapshotPayload } from './s3aLiveLabHandoff';
 /**
  * Converts Scholar Explorer ResearchPaper models to the S3A Snapshot specification.
  */
+export async function checkS3ALrsHealth(): Promise<{ online: boolean; endpoint: string; about?: any }> {
+  try {
+    const res = await fetch('/api/xapi/about', {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return { online: false, endpoint: 'https://34.74.163.88.sslip.io/xapi' };
+    const data = (await res.json()) as { online?: boolean; endpoint?: string; about?: any };
+    return {
+      online: Boolean(data.online),
+      endpoint: data.endpoint || 'https://34.74.163.88.sslip.io/xapi',
+      about: data.about,
+    };
+  } catch {
+    return { online: false, endpoint: 'https://34.74.163.88.sslip.io/xapi' };
+  }
+}
+
+export function getWorkspaceSnapshotContext(): {
+  research_question?: string;
+  review_scope?: string;
+  inclusion_criteria?: string[];
+  exclusion_criteria?: string[];
+} {
+  try {
+    const rq = localStorage.getItem('scholar_workspace_research_question')?.trim();
+    const scope = localStorage.getItem('scholar_workspace_scope_label')?.trim();
+    const incRaw = localStorage.getItem('scholar_workspace_inclusion_criteria');
+    const excRaw = localStorage.getItem('scholar_workspace_exclusion_criteria');
+    const inclusion_criteria = incRaw ? JSON.parse(incRaw) : undefined;
+    const exclusion_criteria = excRaw ? JSON.parse(excRaw) : undefined;
+    return {
+      ...(rq ? { research_question: rq } : {}),
+      ...(scope ? { review_scope: scope } : {}),
+      ...(Array.isArray(inclusion_criteria) ? { inclusion_criteria } : {}),
+      ...(Array.isArray(exclusion_criteria) ? { exclusion_criteria } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export function convertPapersToS3APayload(
   papers: ResearchPaper[],
   query: string = '',

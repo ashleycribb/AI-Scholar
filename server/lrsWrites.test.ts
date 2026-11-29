@@ -91,15 +91,10 @@ describe("POST /xapi/statements stores what it acknowledges", () => {
     expect(body.error).toBe("statements_not_stored");
   });
 
-  test("the legacy /api/lrs/sql-lrs and duckdb-lrs POST routes also store, or fail", async () => {
+  test("the /api/lrs/sql-lrs POST route also stores statements", async () => {
     const a = await fetch(url + "/api/lrs/sql-lrs/statements", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(stmt("00000000-0000-4000-8000-000000000007")) });
     expect(a.status).toBe(201);
-    const b = await fetch(url + "/api/lrs/duckdb-lrs/statements", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...stmt(""), id: undefined }) });
-    expect(b.status).toBe(201);
-    const bid = (await b.json()).id;
-    expect(bid).toMatch(/^[0-9a-f-]{36}$/);
     const got = await (await fetch(url + "/xapi/statements")).json();
-    expect(got.statements.map((s: any) => s.id)).toContain(bid);
     expect(got.statements.map((s: any) => s.id)).toContain("00000000-0000-4000-8000-000000000007");
   });
 });

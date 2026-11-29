@@ -9,7 +9,7 @@ import http from "http";
 import { createGeminiProxyRouter } from "./server/geminiProxy";
 import { createEmbedRouter, createEmbedderFromEnv } from "./server/embed/embedRoute";
 import { createLLMService } from "./server/llm";
-import { createLocalVerifyRouter } from "./server/localVerify";
+import { registerPaperRegistryRoutes } from "./server/paperRegistryRoutes";
 import { WorkspaceMcpServer } from "./services/mcp-server-impl";
 import { 
   registerCapabilityPackInRegistry, 
@@ -145,15 +145,6 @@ async function startServer() {
     res.json(getResearchGraph(req.params.sessionUuid));
   });
 
-  app.get("/api/xapi/learnmcp/profiles", (req, res) => {
-    const profilePath = path.join(process.cwd(), "public", "xapi", "research_traceability_profile.json");
-    if (fs.existsSync(profilePath)) {
-      res.sendFile(profilePath);
-    } else {
-      res.status(404).json({ error: "xAPI Profile not found" });
-    }
-  });
-
   // --- Bi-Directional Capability Marketplace Sync Endpoints ---
   // Registering a pack adds a tool to the server's agent. The route policy requires a signed-in researcher
   // (or admin) with CSRF, or a service token with marketplace:write.
@@ -229,8 +220,8 @@ async function startServer() {
     });
   });
 
-  // Runs the logician nanobot on a vault file. No shell; path confined to the vault (see server/localVerify.ts).
-  app.use("/api/local", createLocalVerifyRouter());
+  // --- Verified Paper Registry Proxy (GCP Cloud Run + local fallback) ---
+  registerPaperRegistryRoutes(app);
 
   // --- OpenAlex Proxy Routes ---
   app.get("/api/openalex/autocomplete", async (req, res) => {

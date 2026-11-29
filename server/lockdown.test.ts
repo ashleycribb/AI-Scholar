@@ -15,9 +15,8 @@ import { AuthStore } from "./auth/store";
 import type { MailMessage, MailSender } from "./auth/mailer";
 import { applyLockdown, type Lockdown } from "./lockdown";
 import { registerLrsRoutes } from "./lrsRoutes";
-import { SqlLrsStore, useSqlLrsStore, buildDuckDbDelete } from "./lrsDatabase";
+import { SqlLrsStore, useSqlLrsStore } from "./lrsDatabase";
 import { createSourceApprovalRouter } from "./sourceApproval";
-import { createLocalVerifyRouter } from "./localVerify";
 import * as registry from "./sourceRegistry";
 import { loadServiceAuth, MIN_TOKEN_LENGTH } from "./serviceAuth";
 import { loadCorsConfig } from "./cors";
@@ -148,12 +147,6 @@ beforeAll(async () => {
   app.get("/mcp", (_q, r) => { r.json({ sse: true }); });
   app.post("/mcp/messages", (_q, r) => { r.json({ ok: true }); });
   app.get("/api/local/vault", (_q, r) => { r.json([]); });
-  fs.mkdirSync(path.join(tmp, "vault"));
-  fs.writeFileSync(path.join(tmp, "vault", "note.md"), "# hi");
-  app.use("/api/local", createLocalVerifyRouter({
-    vaultDir: path.join(tmp, "vault"),
-    execFile: ((_f: string, args: string[], _o: unknown, cb: (e: Error | null, out: string, err: string) => void) => { verifyCalls.push(args); cb(null, "verified", ""); }) as any,
-  }));
   app.get("/api/sources/registry", (_q, r) => { r.json(registry.getSourcesRegistry()); });
   app.post("/api/sources/test-endpoint", (_q, r) => { r.json({ online: true }); });
   app.post("/api/sources/propose", async (req, r) => { try { r.json(await registry.proposeSource(req.body.sourceId, req.body.recipientEmail)); } catch (e: any) { r.status(400).json({ error: e.message }); } });
@@ -181,7 +174,6 @@ const ALL: RoleName[] = ["participant", "researcher", "committee", "admin"];
 const STAFF: RoleName[] = ["researcher", "committee", "admin"];
 const RES: RoleName[] = ["researcher", "admin"];
 const CASES: Case[] = [
-  { m: "POST", p: "/api/local/verify", body: { filePath: "note.md" }, allowed: RES },
   { m: "GET", p: "/api/local/vault", allowed: RES },
   { m: "POST", p: "/api/marketplace/capabilities", body: { manifest: {} }, allowed: RES },
   { m: "GET", p: "/api/marketplace/capabilities", allowed: ALL },
@@ -196,12 +188,9 @@ const CASES: Case[] = [
   { m: "POST", p: "/api/provenance/evidence", body: {}, allowed: STAFF },
   { m: "GET", p: "/api/provenance/claims/c1", allowed: STAFF },
   { m: "GET", p: "/api/provenance/sessions/s1", allowed: STAFF },
-  { m: "GET", p: "/api/analytics/duckdb-export", allowed: STAFF },
   { m: "GET", p: "/api/lrs/status", allowed: ALL },
   { m: "GET", p: "/api/lrs/sql-lrs/statements", allowed: ALL },
-  { m: "GET", p: "/api/lrs/duckdb-lrs/statements?sessionUuid=x", allowed: ALL },
   { m: "POST", p: "/api/lrs/sql-lrs/statements", body: { actor: {}, verb: {}, object: {} }, allowed: ALL },
-  { m: "POST", p: "/api/lrs/duckdb-lrs/statements", body: { actor: {}, verb: {}, object: {} }, allowed: ALL },
   { m: "GET", p: "/xapi/statements", allowed: ALL },
   { m: "POST", p: "/xapi/statements", body: { id: "i", actor: {}, verb: {}, object: {} }, allowed: ALL },
   { m: "GET", p: "/xapi/activities/state?activityId=a&stateId=s", allowed: ALL },
@@ -230,7 +219,7 @@ describe("401 / 403 / allowed for every governed route", () => {
     expect((await call("DELETE", "/xapi/statements/by-actor", { as: "committee" })).status).toBe(403);
   });
   test("upper-case / trailing-slash variants of a locked route are locked too", async () => {
-    expect((await call("POST", "/API/Local/Verify/", { body: { filePath: "note.md" } })).status).toBe(401);
+    expect((await call("GET", "/API/Local/Vault/")).status).toBe(401);
     expect((await call("GET", "/MCP")).status).toBe(401);
     expect((await call("DELETE", "/XAPI/statements/by-actor?actor=x")).status).toBe(401);
   });
@@ -309,12 +298,6 @@ describe("?role= and ?userName= are not trusted (LRS reads)", () => {
   });
   test("handlers ignore role even when it is the only thing sent (no session = 401, not researcher access)", async () => {
     expect((await call("GET", "/api/lrs/sql-lrs/statements?role=researcher")).status).toBe(401);
-    expect((await call("GET", "/api/lrs/duckdb-lrs/statements?role=researcher")).status).toBe(401);
-  });
-  test("participants must name a sessionUuid for the DuckDB view; DuckDB is off here so results are empty either way", async () => {
-    const r = await (await call("GET", "/api/lrs/duckdb-lrs/statements?role=researcher", { as: "participant" })).json();
-    expect(r.accessScope).toBe("participant-privacy-scoped");
-    expect(r.sessionUuid).toBe("current-session-only");
   });
 });
 
@@ -391,7 +374,7 @@ describe("delete my data: own data only, exact match, parameterized", () => {
   });
 });
 
-describe("unit: delete targets and DuckDB delete statement", () => {
+describe("unit: delete targets", () => {
   const participant = { kind: "session" as const, email: "Student@Uni.edu", role: "participant" as const };
   test("resolveDeleteTargets", () => {
     expect(resolveDeleteTargets(participant, undefined)).toEqual({ ok: true, actors: ownActorIds("student@uni.edu") });
@@ -407,47 +390,6 @@ describe("unit: delete targets and DuckDB delete statement", () => {
     expect(readScopeFor(participant).kind).toBe("own");
     expect(readScopeFor({ kind: "session", email: "a@b.co", role: "researcher" }).kind).toBe("all");
     expect(readScopeFor({ kind: "service", name: "s", scopes: new Set(["marketplace:read"]) })).toEqual({ kind: "own", actors: [] });
-  });
-  test("the DuckDB delete is parameterized: no actor text in the SQL, and it runs", async () => {
-    const evil = "x' OR 1=1 --";
-    const { sql, params } = buildDuckDbDelete([evil, "%"]);
-    expect(sql).not.toContain("OR 1=1");
-    expect(sql).not.toContain("LIKE");
-    expect(sql.match(/\?/g)!.length).toBe(params.length);
-
-    let duckdbMod: any = null;
-    try {
-      const pkg = "duckdb";
-      duckdbMod = (await import(/* @vite-ignore */ pkg)).default;
-    } catch {
-      duckdbMod = null;
-    }
-
-    if (duckdbMod) {
-      const db = new duckdbMod.Database(":memory:");
-      const run = (q: string, ...a: any[]) => new Promise<any>((res, rej) => db.run(q, ...a, (e: any) => (e ? rej(e) : res(null))));
-      const all = (q: string) => new Promise<any[]>((res, rej) => db.all(q, (e: any, r: any) => (e ? rej(e) : res(r))));
-      await run("CREATE TABLE xapi_audit_trail (session_uuid VARCHAR, agent_name VARCHAR, timestamp VARCHAR, xapi_payload VARCHAR)");
-      await run(`INSERT INTO xapi_audit_trail VALUES ('s','alice','t','{"actor":{"name":"alice","mbox":"mailto:alice@x.io"}}'),('s','bob','t','{"actor":{"name":"bob"}}'),('s','bobby','t','{"actor":{"name":"bobby"}}')`);
-      const del = buildDuckDbDelete(["%"]);
-      await run(del.sql, ...del.params);
-      expect((await all("SELECT count(*) c FROM xapi_audit_trail"))[0].c).toBe(3n);
-      const del2 = buildDuckDbDelete(["mailto:alice@x.io", "bob"]);
-      await run(del2.sql, ...del2.params);
-      expect((await all("SELECT agent_name FROM xapi_audit_trail")).map(r => r.agent_name)).toEqual(["bobby"]);
-    } else {
-      // Run the exact same parameterized SQL shape against built-in node:sqlite (mapping json_extract_string -> json_extract)
-      const db = new DatabaseSync(":memory:");
-      db.exec("CREATE TABLE xapi_audit_trail (session_uuid TEXT, agent_name TEXT, timestamp TEXT, xapi_payload TEXT)");
-      db.exec(`INSERT INTO xapi_audit_trail VALUES ('s','alice','t','{"actor":{"name":"alice","mbox":"mailto:alice@x.io"}}'),('s','bob','t','{"actor":{"name":"bob"}}'),('s','bobby','t','{"actor":{"name":"bobby"}}')`);
-      const toSqlite = (q: string) => q.replaceAll("json_extract_string", "json_extract");
-      const del = buildDuckDbDelete(["%"]);
-      db.prepare(toSqlite(del.sql)).run(...del.params);
-      expect((db.prepare("SELECT count(*) c FROM xapi_audit_trail").get() as any).c).toBe(3);
-      const del2 = buildDuckDbDelete(["mailto:alice@x.io", "bob"]);
-      db.prepare(toSqlite(del2.sql)).run(...del2.params);
-      expect((db.prepare("SELECT agent_name FROM xapi_audit_trail").all() as any[]).map(r => r.agent_name)).toEqual(["bobby"]);
-    }
   });
 });
 
@@ -492,9 +434,7 @@ describe("service tokens (non-browser clients)", () => {
   test("a valid token without the scope is 403, and never reaches other roles' routes", async () => {
     expect((await call("POST", "/xapi/statements", { headers: bearer(SVC_RO), body: { id: "i", actor: {}, verb: {}, object: {} } })).status).toBe(403);
     expect((await call("POST", "/api/marketplace/capabilities", { headers: bearer(SVC_RO), body: {} })).status).toBe(403);
-    expect((await call("POST", "/api/local/verify", { headers: bearer(SVC_TOKEN), body: { filePath: "note.md" } })).status).toBe(403); // no service scope exists for it
     expect((await call("POST", "/api/sources/approve/src_a", { headers: bearer(SVC_TOKEN) })).status).toBe(403);
-    expect((await call("GET", "/api/analytics/duckdb-export", { headers: bearer(SVC_TOKEN) })).status).toBe(403);
   });
   test("the MCP endpoint accepts a service token with the mcp scope", async () => {
     expect((await call("GET", "/mcp", { headers: bearer(SVC_TOKEN) })).status).toBe(200);
@@ -675,19 +615,6 @@ describe("source approval link", () => {
     expect(approvalTokenValid(s, "short")).toBe(false);
     expect(approvalTokenValid(undefined, tok)).toBe(false);
     expect(s.approvalTokenHash).not.toContain(tok);
-  });
-});
-
-describe("local verify route", () => {
-  beforeEach(() => { verifyCalls = []; });
-  test("a researcher can run it on a vault file; nothing reaches the runner for anyone else", async () => {
-    expect((await call("POST", "/api/local/verify", { as: "participant", body: { filePath: "note.md" } })).status).toBe(403);
-    expect((await call("POST", "/api/local/verify", { body: { filePath: "note.md" } })).status).toBe(401);
-    expect((await call("POST", "/api/local/verify", { as: "researcher", csrf: false, body: { filePath: "note.md" } })).status).toBe(403);
-    expect(verifyCalls.length).toBe(0);
-    const ok = await call("POST", "/api/local/verify", { as: "researcher", body: { filePath: "note.md" } });
-    expect(ok.status).toBe(200);
-    expect(verifyCalls.length).toBe(1);
   });
 });
 

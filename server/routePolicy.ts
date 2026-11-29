@@ -51,7 +51,9 @@ export const ROUTE_POLICY: Rule[] = [
   pub("health", ["GET"], "/api/health", "Liveness"),
   pub("status", ["GET"], "/api/status", "Liveness"),
   pub("xapi-about", ["GET"], "/xapi/about", "xAPI about: public, but credentials that are presented must be valid", true),
-  pub("xapi-profile", ["GET"], "/api/xapi/learnmcp/profiles", "Public xAPI profile document"),
+  pub("api-xapi-about", ["GET"], "/api/xapi/about", "GCP S3A LRS health probe"),
+  signedIn("api-xapi-read", ["GET"], "/api/xapi/**", ANY, "xapi:read", "Proxy xAPI reads to GCP S3A LRS"),
+  signedIn("api-xapi-write", ["POST", "PUT"], "/api/xapi/**", ANY, "xapi:write", "Proxy xAPI writes to GCP S3A LRS"),
   pub("proxy-openalex", ["GET"], "/api/openalex/**", "Read-only OpenAlex proxy (no rate limit yet)"),
   pub("proxy-s2", ["GET"], "/api/s2/**", "Read-only Semantic Scholar proxy (no rate limit yet)"),
   pub("proxy-scholar", ["GET"], "/api/scholar", "SerpApi proxy (spends the server key; rate limit is a follow-up)"),
@@ -76,9 +78,6 @@ export const ROUTE_POLICY: Rule[] = [
   signedIn("lrs-status", ["GET"], "/api/lrs/status", ANY, undefined, "Counts and engine info"),
   signedIn("lrs-sql-get", ["GET"], "/api/lrs/sql-lrs/statements", ANY, "xapi:read", "Scope from the session role; ?role= and ?userName= are ignored"),
   signedIn("lrs-sql-post", ["POST"], "/api/lrs/sql-lrs/statements", ANY, "xapi:write", "Write a statement (append-only SQLite log)"),
-  signedIn("lrs-duck-get", ["GET"], "/api/lrs/duckdb-lrs/statements", ANY, "xapi:read", "Scope from the session role; participants must name a sessionUuid"),
-  signedIn("lrs-duck-post", ["POST"], "/api/lrs/duckdb-lrs/statements", ANY, "xapi:write", "Write a statement (append-only SQLite log)"),
-  signedIn("analytics-export", ["GET"], "/api/analytics/duckdb-export", RESEARCH_STAFF, undefined, "Full analytics export"),
 
   // --- research data ---
   signedIn("provenance-write", ["POST"], "/api/provenance/**", RESEARCH_STAFF, undefined, "Record claims / evidence"),
@@ -90,9 +89,12 @@ export const ROUTE_POLICY: Rule[] = [
   signedIn("mcp-sse", ["GET"], "/mcp", RESEARCHER, "mcp", "MCP SSE stream (tools spawn local processes)"),
   signedIn("mcp-messages", ["POST"], "/mcp/messages", RESEARCHER, "mcp", "MCP messages"),
   signedIn("local-vault", ["GET"], "/api/local/vault", RESEARCHER, undefined, "Lists vault files"),
-  signedIn("local-verify", ["POST"], "/api/local/verify", RESEARCHER, undefined, "Runs the logician nanobot on a vault file"),
 
-  // --- source registry ---
+  // --- source registry & verified paper registry ---
+  signedIn("paper-registry-search", ["GET"], "/api/registry/search", ANY, undefined, "Read-through search of verified paper registry"),
+  signedIn("paper-registry-lookup", ["POST"], "/api/registry/lookup", ANY, undefined, "Batch canonical lookup in verified paper registry"),
+  signedIn("paper-registry-upsert", ["POST"], "/api/registry/upsert", ANY, undefined, "Write-through promotion of public verified paper metadata"),
+  signedIn("paper-registry-alerts", ["GET"], "/api/registry/alerts", ANY, undefined, "Version/retraction alerts from verified paper registry"),
   signedIn("sources-test", ["POST"], "/api/sources/test-endpoint", RESEARCH_STAFF, undefined, "Outbound endpoint probe"),
   signedIn("sources-propose", ["POST"], "/api/sources/propose", RESEARCH_STAFF, undefined, "Create a proposal and approval token"),
   signedIn("sources-approve", ["POST"], "/api/sources/approve/*", RESEARCH_STAFF, undefined, "Human approval of a source"),

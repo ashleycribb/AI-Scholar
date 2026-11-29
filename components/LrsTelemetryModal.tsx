@@ -209,61 +209,51 @@ export const LrsTelemetryModal: React.FC<LrsTelemetryModalProps> = ({
                   </div>
                 </div>
 
-                {/* learnmcp-xapi */}
+                {/* S3A LRS Server */}
                 <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 bg-blue-100 text-blue-800 rounded">
-                      Protocol Bridge
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded">
+                      xAPI 1.0.3 Server
                     </span>
-                    <a
-                      href={status?.learnMcpXapi.githubRepo || 'https://github.com/DavidLMS/learnmcp-xapi'}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-xs text-indigo-600 hover:underline flex items-center gap-1 font-bold"
-                    >
-                      <span>GitHub</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
+                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full ${
+                      status?.s3aLrs?.status === 'active'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-100 text-slate-600'
+                    }`}>
+                      {status?.s3aLrs?.status === 'active' ? 'Online' : 'Offline Fallback'}
+                    </span>
                   </div>
                   <div>
-                    <h3 className="font-extrabold text-slate-900 text-base">learnmcp-xapi</h3>
-                    <p className="text-xs text-slate-500 font-mono mt-0.5">DavidLMS/learnmcp-xapi</p>
+                    <h3 className="font-extrabold text-slate-900 text-base">S3A LRS Server</h3>
+                    <p className="text-xs text-slate-500 font-mono mt-0.5 truncate">/api/xapi/statements</p>
                   </div>
                   <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                    Integrates xAPI Research Traceability Profile verbs and statements directly into Model Context Protocol tools.
+                    Hosted GCP S3A Learning Record Store receiving human and AI xAPI 1.0.3 statements via server proxy.
                   </p>
                   <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-                    <span className="text-slate-500 font-bold">Bridge Tools Active:</span>
-                    <span className="font-black text-slate-900 font-mono">{status?.learnMcpXapi.mcpToolsRegistered ?? 3}</span>
+                    <span className="text-slate-500 font-bold">Health Endpoint:</span>
+                    <span className="font-black text-slate-900 font-mono">/api/xapi/about</span>
                   </div>
                 </div>
 
-                {/* DuckDB Vertical LRS */}
+                {/* AI Oversight & Session Traces */}
                 <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 bg-purple-100 text-purple-800 rounded">
-                      AI Agent LRS
+                      AI Trace Ledger
                     </span>
-                    <a
-                      href={status?.duckDbVerticalLrs.githubRepo || 'https://github.com/duckdb/duckdb'}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-xs text-indigo-600 hover:underline flex items-center gap-1 font-bold"
-                    >
-                      <span>GitHub</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
+                    <span className="text-xs text-slate-500 font-mono font-bold">S3A WASM + LRS</span>
                   </div>
                   <div>
-                    <h3 className="font-extrabold text-slate-900 text-base">DuckDB Vertical LRS</h3>
-                    <p className="text-xs text-slate-500 font-mono mt-0.5">duckdb/duckdb</p>
+                    <h3 className="font-extrabold text-slate-900 text-base">AI &amp; Agent Oversight</h3>
+                    <p className="text-xs text-slate-500 font-mono mt-0.5">/xapi/statements</p>
                   </div>
                   <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                    Columnar vertical LRS storing high-throughput execution traces for AI Source Scout & Deep Research Assistant by UUID.
+                    Tracks AI Source Scout, Workspace Assistant, and Literature Synthesis execution traces by session UUID.
                   </p>
                   <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-                    <span className="text-slate-500 font-bold">{isResearcher ? 'Active System Sessions:' : 'My Active Traces:'}</span>
-                    <span className="font-black text-slate-900 font-mono">{isResearcher ? (status?.duckDbVerticalLrs.activeSessionsCount ?? 0) : duckDbStatements.length}</span>
+                    <span className="text-slate-500 font-bold">{isResearcher ? 'Recorded Traces:' : 'My Active Traces:'}</span>
+                    <span className="font-black text-slate-900 font-mono">{duckDbStatements.length}</span>
                   </div>
                 </div>
 
@@ -273,19 +263,19 @@ export const LrsTelemetryModal: React.FC<LrsTelemetryModalProps> = ({
               <div className="bg-slate-900 text-white p-6 rounded-2xl space-y-4">
                 <div className="flex items-center gap-2">
                   <Tag className="w-4 h-4 text-indigo-400" />
-                  <h4 className="font-extrabold text-sm uppercase tracking-wider text-indigo-300">Backend LRS Architecture & Security Boundaries</h4>
+                  <h4 className="font-extrabold text-sm uppercase tracking-wider text-indigo-300">Backend LRS Architecture &amp; Security Boundaries</h4>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
                   <div className="bg-slate-800 p-4 rounded-xl border border-slate-700 space-y-2">
-                    <div className="font-bold text-emerald-400 uppercase tracking-widest text-[10px]">Human User Routing (Yet SQL LRS):</div>
-                    <p className="text-slate-300">Target LRS: <span className="text-white font-bold">Yet SQL LRS</span></p>
-                    <p className="text-slate-400 text-[11px]">Backend API: /api/lrs/sql-lrs/statements</p>
+                    <div className="font-bold text-emerald-400 uppercase tracking-widest text-[10px]">S3A LRS Server (GCP):</div>
+                    <p className="text-slate-300">Target LRS: <span className="text-white font-bold">S3A LRS Server</span></p>
+                    <p className="text-slate-400 text-[11px]">Proxy API: /api/xapi/statements</p>
                     <p className="text-slate-400 text-[11px]">Access Policy: {isResearcher ? 'Researcher Unrestricted' : 'User Privacy Isolated'}</p>
                   </div>
                   <div className="bg-slate-800 p-4 rounded-xl border border-slate-700 space-y-2">
-                    <div className="font-bold text-indigo-400 uppercase tracking-widest text-[10px]">AI Agent Routing (DuckDB Vertical LRS):</div>
-                    <p className="text-slate-300">Target LRS: <span className="text-white font-bold">DuckDB Vertical LRS</span></p>
-                    <p className="text-slate-400 text-[11px]">Backend API: /api/lrs/duckdb-lrs/statements</p>
+                    <div className="font-bold text-indigo-400 uppercase tracking-widest text-[10px]">Local Session Continuity:</div>
+                    <p className="text-slate-300">Target Store: <span className="text-white font-bold">S3A WASM + Statement Log</span></p>
+                    <p className="text-slate-400 text-[11px]">Health Probe: /api/xapi/about</p>
                     <p className="text-slate-400 text-[11px]">Session Lock: {isResearcher ? 'Global Multi-Session' : 'User Active Session Lock'}</p>
                   </div>
                 </div>
@@ -416,9 +406,8 @@ export const LrsTelemetryModal: React.FC<LrsTelemetryModalProps> = ({
         {/* Footer */}
         <div className="p-4 bg-slate-100 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
           <div className="flex items-center gap-4">
-            <span><strong>Yet SQL LRS:</strong> yetanalytics/lrsql</span>
-            <span><strong>learnmcp-xapi:</strong> DavidLMS/learnmcp-xapi</span>
-            <span><strong>DuckDB:</strong> duckdb/duckdb</span>
+            <span><strong>S3A LRS Server:</strong> xAPI 1.0.3 (/api/xapi/about)</span>
+            <span><strong>S3A WASM:</strong> Sovereign Snapshot Engine</span>
           </div>
           <button
             onClick={onClose}

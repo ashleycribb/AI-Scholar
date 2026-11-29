@@ -1,6 +1,18 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import type { GoldStandardPaper, TestHarnessResult, UserStudyData, UserSession, ResearchPaper } from '../types';
+import type {
+  AdvancedSearchOptions,
+  AnalysisResult,
+  GoldStandardPaper,
+  ResearchPaper,
+  SummaryLength,
+  SummaryStyle,
+  TestHarnessResult,
+  UserSession,
+  UserStudyData
+} from '../types';
 import * as apiService from '../services/apiService';
+import { StudyResultsDashboard } from './StudyResultsDashboard';
+import { IRBInspectionView } from './IRBInspectionView';
 import { analyticsService } from '../services/analyticsService';
 import { AnnotationModal } from './AnnotationModal';
 import { AnalyticsViewer } from './AnalyticsViewer';
@@ -39,7 +51,8 @@ import {
   Upload,
   FileBox,
   User,
-  Bot
+  Bot,
+  BarChart2
 } from 'lucide-react';
 
 interface ResearcherDashboardProps {
@@ -52,11 +65,26 @@ interface ResearcherDashboardProps {
   onStartUserStudy?: () => void;
   workspacePapers?: ResearchPaper[];
   searchQuery?: string;
+  searchResults?: ResearchPaper[];
+  searchOptions?: AdvancedSearchOptions;
+  isSearching?: boolean;
+  searchAnalysis?: AnalysisResult | null;
+  searchSummary?: string;
+  isSearchAnalysisLoading?: boolean;
+  isSearchSummaryLoading?: boolean;
+  summaryLength?: SummaryLength;
+  summaryStyle?: SummaryStyle;
+  onRunSearch?: (query: string, options: AdvancedSearchOptions) => void;
+  onToggleWorkspacePaper?: (paper: ResearchPaper) => void;
+  onSelectPaper?: (paper: ResearchPaper) => void;
+  onOpenSnapshotDialog?: () => void;
+  onRetrySearchSynthesis?: () => void;
+  activeSearchSources?: string[];
 }
 
-type DashboardRole = 'pi' | 'committee';
-type PiTab = 'setup' | 'participants' | 'activity' | 'dataset' | 'harness' | 'analytics' | 'export';
-type CommitteeTab = 'submission' | 'checks' | 'decisions';
+type DashboardRole = 'pi' | 'committee' | 'irb';
+type PiTab = 'study_results' | 'setup' | 'participants' | 'activity' | 'dataset' | 'harness' | 'analytics' | 'export';
+type CommitteeTab = 'study_results' | 'submission' | 'checks' | 'decisions';
 
 export interface LoadedParticipantSnapshot {
   id: string;
@@ -265,7 +293,22 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
   testResults = [],
   runTestHarness = () => {},
   workspacePapers = [],
-  searchQuery = 'Scalable Evidence Synthesis'
+  searchQuery = '',
+  searchResults = [],
+  searchOptions = {},
+  isSearching = false,
+  searchAnalysis = null,
+  searchSummary = '',
+  isSearchAnalysisLoading = false,
+  isSearchSummaryLoading = false,
+  summaryLength = 'medium',
+  summaryStyle = 'paragraph',
+  onRunSearch = () => {},
+  onToggleWorkspacePaper = () => {},
+  onSelectPaper,
+  onOpenSnapshotDialog,
+  onRetrySearchSynthesis,
+  activeSearchSources = ['OpenAlex', 'Semantic Scholar', 'Crossref']
 }) => {
   // Role view chosen at sign-in
   const defaultRole: DashboardRole = user?.role === 'committee_member' ? 'committee' : 'pi';
@@ -280,8 +323,8 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
   }, [user]);
 
   // Tab State
-  const [piTab, setPiTab] = useState<PiTab>('setup');
-  const [committeeTab, setCommitteeTab] = useState<CommitteeTab>('submission');
+  const [piTab, setPiTab] = useState<PiTab>('study_results');
+  const [committeeTab, setCommitteeTab] = useState<CommitteeTab>('study_results');
 
   // Real participant files loaded by PI (Issue 3: No placeholder data!)
   const [loadedParticipantFiles, setLoadedParticipantFiles] = useState<LoadedParticipantSnapshot[]>([]);
@@ -600,8 +643,37 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
               <span className="w-1.5 h-1.5 rounded-full bg-amber-600" />
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveRole('irb')}
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
+              activeRole === 'irb'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+            <span>IRB View</span>
+          </button>
         </div>
       </div>
+
+      {/* ========================================================================= */}
+      {/* IRB VIEW (Whole-Study Read-Only Inspection & Compliance Screening)        */}
+      {/* ========================================================================= */}
+      {activeRole === 'irb' && (
+        <IRBInspectionView
+          user={user}
+          searchQuery={searchQuery}
+          searchOptions={searchOptions}
+          searchResults={searchResults}
+          workspacePapers={workspacePapers}
+          activeSearchSources={activeSearchSources}
+          onSelectPaper={onSelectPaper}
+          onOpenSnapshotDialog={onOpenSnapshotDialog}
+        />
+      )}
 
       {/* ========================================================================= */}
       {/* PI VIEW                                                                   */}
@@ -612,6 +684,16 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
         <div className="space-y-5">
           {/* PI Navigation Tabs */}
           <div className="flex border-b border-slate-200 overflow-x-auto gap-1 text-xs font-bold text-slate-600">
+            <button
+              onClick={() => setPiTab('study_results')}
+              className={`py-2.5 px-3.5 border-b-2 flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                piTab === 'study_results' ? 'border-slate-900 text-slate-900' : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <BarChart2 className="w-4 h-4 text-indigo-600" />
+              <span>Study Results &amp; Search</span>
+            </button>
+
             <button
               onClick={() => setPiTab('setup')}
               className={`py-2.5 px-3.5 border-b-2 flex items-center gap-1.5 whitespace-nowrap transition-colors ${
@@ -682,6 +764,30 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
               <span>Export (.s3a)</span>
             </button>
           </div>
+
+          {/* TAB 0: Study Results & Search */}
+          {piTab === 'study_results' && (
+            <StudyResultsDashboard
+              role="pi"
+              user={user}
+              searchQuery={searchQuery}
+              searchOptions={searchOptions}
+              searchResults={searchResults}
+              workspacePapers={workspacePapers}
+              isSearching={isSearching}
+              searchAnalysis={searchAnalysis}
+              searchSummary={searchSummary}
+              isSearchAnalysisLoading={isSearchAnalysisLoading}
+              isSearchSummaryLoading={isSearchSummaryLoading}
+              summaryLength={summaryLength}
+              summaryStyle={summaryStyle}
+              onRunSearch={onRunSearch}
+              onToggleWorkspacePaper={onToggleWorkspacePaper}
+              onSelectPaper={onSelectPaper}
+              onOpenSnapshotDialog={onOpenSnapshotDialog}
+              onRetrySearchSynthesis={onRetrySearchSynthesis}
+            />
+          )}
 
           {/* TAB 1: Study Setup (Issue 2: never call set_consent from PI view) */}
           {piTab === 'setup' && (
@@ -1104,6 +1210,16 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
           {/* Committee Navigation Tabs */}
           <div className="flex border-b border-slate-200 overflow-x-auto gap-1 text-xs font-bold text-slate-600">
             <button
+              onClick={() => setCommitteeTab('study_results')}
+              className={`py-2.5 px-3.5 border-b-2 flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                committeeTab === 'study_results' ? 'border-amber-600 text-amber-900' : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <BarChart2 className="w-4 h-4 text-amber-700" />
+              <span>Study Results &amp; Search</span>
+            </button>
+
+            <button
               onClick={() => setCommitteeTab('submission')}
               className={`py-2.5 px-3.5 border-b-2 flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                 committeeTab === 'submission' ? 'border-amber-600 text-amber-900' : 'border-transparent hover:text-slate-900'
@@ -1133,6 +1249,30 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
               <span>Decisions &amp; Sign-Off</span>
             </button>
           </div>
+
+          {/* TAB 0: Study Results & Verification Search */}
+          {committeeTab === 'study_results' && (
+            <StudyResultsDashboard
+              role="committee"
+              user={user}
+              searchQuery={searchQuery}
+              searchOptions={searchOptions}
+              searchResults={searchResults}
+              workspacePapers={workspacePapers}
+              isSearching={isSearching}
+              searchAnalysis={searchAnalysis}
+              searchSummary={searchSummary}
+              isSearchAnalysisLoading={isSearchAnalysisLoading}
+              isSearchSummaryLoading={isSearchSummaryLoading}
+              summaryLength={summaryLength}
+              summaryStyle={summaryStyle}
+              onRunSearch={onRunSearch}
+              onToggleWorkspacePaper={onToggleWorkspacePaper}
+              onSelectPaper={onSelectPaper}
+              onRetrySearchSynthesis={onRetrySearchSynthesis}
+              onOpenCommitteeDecisions={() => setCommitteeTab('decisions')}
+            />
+          )}
 
           {/* TAB 1: Submission (Project Report, Claims, Linked Evidence Papers) */}
           {committeeTab === 'submission' && (

@@ -174,7 +174,7 @@ describe('LRS dashboards', () => {
     await fetchUserSqlLrsStatements('researcher', 'someone');
     await fetchAgentDuckDbStatements('0190aaaa', 'participant', 'someone');
     const urls = apiCalls().map(c => c.url);
-    expect(urls).toEqual(['/api/lrs/status', '/api/lrs/sql-lrs/statements', '/api/lrs/duckdb-lrs/statements?sessionUuid=0190aaaa']);
+    expect(urls).toEqual(['/api/lrs/status', '/api/lrs/sql-lrs/statements', '/api/lrs/sql-lrs/statements?sessionUuid=0190aaaa']);
     for (const u of urls) expect(u).not.toMatch(/role=|userName=/);
   });
 

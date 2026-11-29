@@ -521,6 +521,10 @@ export const createWorkspaceChatSession = (papers: ResearchPaper[], modelId: str
     return geminiService.createWorkspaceChatSession(papers, modelId, history);
 };
 
+export const extractStructuredClaims = async (papers: ResearchPaper[], model?: ModelDefinition) => {
+    return geminiService.extractStructuredClaims(papers, model);
+};
+
 export const generateProjectReport = async (metrics: {
     datasetSize: number;
     testAccuracy: number;

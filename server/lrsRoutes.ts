@@ -6,8 +6,6 @@
 import type { Express, Request, Response } from "express";
 import {
   deleteSqlLrsStatementsByActor,
-  getDuckDbStatements,
-  getDuckDbStats,
   getSqlLrsCount,
   getSqlLrsStatements,
   getXapiState,
@@ -19,6 +17,44 @@ import {
 import { clampLimit, readScopeFor, resolveDeleteTargets, scopedStateId, stateOwner } from "./lrsAccess";
 import { randomUUID } from "node:crypto";
 import type { Principal } from "./routePolicy";
+
+export const DEFAULT_S3A_LRS_URL = "https://34.74.163.88.sslip.io/xapi";
+
+export function getS3ALrsUrl(): string {
+  const raw = (process.env.S3A_LRS_URL || process.env.VITE_S3A_LRS_URL || DEFAULT_S3A_LRS_URL).trim();
+  return raw.replace(/\/+$/, "");
+}
+
+function getS3ALrsHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    "X-Experience-API-Version": "1.0.3",
+    "Content-Type": "application/json",
+  };
+  const authHeader = (process.env.S3A_LRS_AUTH_HEADER || "").trim();
+  const token = (process.env.S3A_LRS_TOKEN || "").trim();
+  if (authHeader) {
+    headers["Authorization"] = authHeader;
+  } else if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function forwardStatementsToGcpLrs(statements: any[]): Promise<boolean> {
+  const baseUrl = getS3ALrsUrl();
+  if (!baseUrl) return false;
+  try {
+    const resp = await fetch(`${baseUrl}/statements`, {
+      method: "POST",
+      headers: getS3ALrsHeaders(),
+      body: JSON.stringify(statements),
+      signal: AbortSignal.timeout(4000),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
 
 /** xAPI `authority`: who vouched for the statement, taken from the server-side session or service token. */
 export function authorityFor(p: Principal | undefined): Record<string, unknown> | null {
@@ -95,6 +131,7 @@ export function registerLrsRoutes(app: Express): void {
     const ids = storeOrFail(res, statements, (req as any).principal);
     if (!ids) return;
     storedIds.push(...ids);
+    void forwardStatementsToGcpLrs(statements);
     console.log(`[S3A LRS] Stored ${storedIds.length} statements via xAPI 1.0.3`);
     res.status(200).json(storedIds);
   });
@@ -202,35 +239,103 @@ export function registerLrsRoutes(app: Express): void {
   app.delete("/xapi/actors/:actorId", handleDeleteByActor);
   app.delete("/api/lrs/actors/:actorId", handleDeleteByActor);
 
-  // --- LRS & xAPI Traceability Engines (Yet SQL LRS, learnmcp-xapi, DuckDB Vertical LRS) ---
+  // --- Hosted GCP S3A LRS Proxy (/api/xapi/* -> ${S3A_LRS_URL}/*) ---
 
-  app.get("/api/lrs/status", async (req, res) => {
+  app.get("/api/xapi/about", async (_req, res) => {
+    const baseUrl = getS3ALrsUrl();
+    try {
+      const resp = await fetch(`${baseUrl}/about`, {
+        method: "GET",
+        headers: getS3ALrsHeaders(),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (resp.ok) {
+        const about = await resp.json().catch(() => ({ version: ["1.0.3"] }));
+        return res.json({ online: true, endpoint: baseUrl, about });
+      }
+      return res.json({ online: false, endpoint: baseUrl, status: resp.status });
+    } catch {
+      return res.json({ online: false, endpoint: baseUrl });
+    }
+  });
+
+  app.all("/api/xapi/*", async (req, res) => {
+    const baseUrl = getS3ALrsUrl();
+    const subPath = req.params[0] ? `/${req.params[0]}` : "";
+    const qsIdx = req.originalUrl.indexOf("?");
+    const qs = qsIdx >= 0 ? req.originalUrl.slice(qsIdx) : "";
+    const targetUrl = `${baseUrl}${subPath}${qs}`;
+
+    try {
+      const resp = await fetch(targetUrl, {
+        method: req.method,
+        headers: getS3ALrsHeaders(),
+        body: req.method !== "GET" && req.method !== "HEAD" ? JSON.stringify(req.body ?? {}) : undefined,
+        signal: AbortSignal.timeout(6000),
+      });
+      res.setHeader("X-Experience-API-Version", "1.0.3");
+      const text = await resp.text();
+      res.status(resp.status);
+      try {
+        return res.json(JSON.parse(text));
+      } catch {
+        return res.send(text);
+      }
+    } catch {
+      // Graceful offline fallback for /statements reads/writes
+      if (subPath === "/statements" && req.method === "GET") {
+        const stmts = queryConformingStatements({
+          registration: typeof req.query.registration === "string" ? req.query.registration : undefined,
+          verb: typeof req.query.verb === "string" ? req.query.verb : undefined,
+          since: typeof req.query.since === "string" ? req.query.since : undefined,
+          limit: clampLimit(req.query.limit, 500, 1000),
+          scope: readScopeFor((req as any).principal),
+        });
+        return res.json({ statements: stmts, more: "", fallback: "local-cache" });
+      }
+      if (subPath === "/statements" && req.method === "POST") {
+        const stmts = Array.isArray(req.body) ? req.body : [req.body];
+        const ids = storeOrFail(res, stmts, (req as any).principal);
+        if (!ids) return;
+        return res.status(200).json(ids);
+      }
+      return res.status(503).json({ error: "S3A LRS Server unreachable", endpoint: baseUrl });
+    }
+  });
+
+  // --- LRS & xAPI Traceability Engines (S3A LRS Server + Local Statement Log) ---
+
+  app.get("/api/lrs/status", async (_req, res) => {
+    const baseUrl = getS3ALrsUrl();
+    let s3aOnline = false;
+    try {
+      const probe = await fetch(`${baseUrl}/about`, {
+        method: "GET",
+        headers: getS3ALrsHeaders(),
+        signal: AbortSignal.timeout(2500),
+      });
+      s3aOnline = probe.ok;
+    } catch {
+      s3aOnline = false;
+    }
+
     try {
       const sqlCount = getSqlLrsCount();
-      const duckDbStats = await getDuckDbStats();
 
       res.json({
+        s3aLrs: {
+          status: s3aOnline ? "active" : "offline",
+          totalStatements: sqlCount,
+          dbEngine: "S3A LRS Server (xAPI 1.0.3)",
+          endpoint: "/api/xapi/statements",
+          aboutEndpoint: "/api/xapi/about",
+          remoteUrl: baseUrl
+        },
         yetSqlLrs: {
           status: "active",
           totalStatements: sqlCount,
-          dbEngine: "Yet SQL LRS (SQLite Engine: sql_lrs.sqlite in the server data directory)",
-          endpoint: "/api/lrs/sql-lrs/statements",
-          githubRepo: "https://github.com/yetanalytics/lrsql"
-        },
-        learnMcpXapi: {
-          status: "active",
-          version: "0.1.0-learnmcp",
-          mcpToolsRegistered: 6,
-          profileUri: "/xapi/research_traceability_profile.json",
-          githubRepo: "https://github.com/DavidLMS/learnmcp-xapi"
-        },
-        duckDbVerticalLrs: {
-          status: "active",
-          totalStatements: duckDbStats.totalStatements,
-          dbEngine: "DuckDB Vertical Columnar Engine (tensor_lrs.duckdb in the server data directory)",
-          activeSessionsCount: duckDbStats.activeSessionsCount,
-          endpoint: "/api/lrs/duckdb-lrs/statements",
-          githubRepo: "https://github.com/duckdb/duckdb"
+          dbEngine: "S3A LRS Server (xAPI 1.0.3)",
+          endpoint: "/api/xapi/statements"
         }
       });
     } catch (err: any) {
@@ -269,53 +374,6 @@ export function registerLrsRoutes(app: Express): void {
     const ids = storeOrFail(res, [{ ...stmt, id: stmt.id || randomUUID() }], (req as any).principal);
     if (!ids) return;
     res.status(201).json({ status: "stored", id: ids[0], lrs: "sql-lrs" });
-  });
-
-  // DuckDB Optional Read-Only Analytics Export
-  app.get("/api/analytics/duckdb-export", async (_req, res) => {
-    try {
-      const { exportDuckDbAnalytics } = await import("./lrsDatabase");
-      const result = await exportDuckDbAnalytics();
-      res.json(result);
-    } catch (err: any) {
-      res.status(500).json({ error: "Analytics export failed", message: err.message });
-    }
-  });
-
-  app.get("/api/lrs/duckdb-lrs/statements", async (req, res) => {
-    const { sessionUuid, agent, limit } = req.query;
-    const scope = readScopeFor((req as any).principal);
-    const isFull = scope.kind === 'all';
-
-    try {
-      const statements = await getDuckDbStatements({
-        sessionUuid: typeof sessionUuid === "string" ? sessionUuid : undefined,
-        agent: typeof agent === "string" ? agent : undefined,
-        limit: clampLimit(limit, 100, 1000),
-        scope
-      });
-
-      res.json({
-        lrsEngine: "duckdb-analytics-readonly",
-        accessScope: isFull ? "researcher-full-system" : "participant-privacy-scoped",
-        sessionUuid: sessionUuid || (isFull ? "all" : "current-session-only"),
-        count: statements.length,
-        statements
-      });
-    } catch (err: any) {
-      res.status(500).json({ error: "Failed to retrieve DuckDB statements" });
-    }
-  });
-
-  app.post("/api/lrs/duckdb-lrs/statements", async (req, res) => {
-    const stmt = req.body;
-    if (!stmt || !stmt.actor || !stmt.verb || !stmt.object) {
-      return res.status(400).json({ error: "Invalid xAPI statement format." });
-    }
-    // DuckDB is a read-only analytics copy; writes go to the same append-only SQLite statement log.
-    const ids = storeOrFail(res, [{ ...stmt, id: stmt.id || randomUUID() }], (req as any).principal);
-    if (!ids) return;
-    res.status(201).json({ status: "stored", id: ids[0], lrs: "sql-lrs", sessionUuid: stmt.context?.sessionUuid });
   });
 
 }
