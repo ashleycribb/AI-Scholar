@@ -1,6 +1,40 @@
 {
   "discovered": [
     {
+      "id": "evil_src",
+      "name": "New Discovered Repository",
+      "description": "Open academic source discovered through research network.",
+      "category": "multidisciplinary",
+      "categoryLabel": "Open Academic Repository",
+      "endpointUrl": "https://internal.corp.example/admin",
+      "protocol": "REST",
+      "license": "Open Access",
+      "recordCount": "1M+ Records",
+      "officialUrl": "",
+      "status": "discovered",
+      "pingStatus": "offline",
+      "emailRecipient": "ashley.e.cribb@gmail.com",
+      "notes": "Added for review",
+      "pingLatencyMs": 0
+    },
+    {
+      "id": "custom_src_1795911507933_399508",
+      "name": "New Discovered Repository",
+      "description": "Open academic source discovered through research network.",
+      "category": "multidisciplinary",
+      "categoryLabel": "Open Academic Repository",
+      "endpointUrl": "https://169.254.169.254/latest/meta-data/",
+      "protocol": "REST",
+      "license": "Open Access",
+      "recordCount": "1M+ Records",
+      "officialUrl": "",
+      "status": "discovered",
+      "pingStatus": "offline",
+      "emailRecipient": "ashley.e.cribb@gmail.com",
+      "notes": "Added for review",
+      "pingLatencyMs": 1
+    },
+    {
       "id": "base_search",
       "name": "Bielefeld Academic Search Engine (BASE)",
       "description": "One of the world's most voluminous academic search engines indexing over 400M+ documents from 11,000+ content providers with normalized OAI-PMH & REST APIs.",
@@ -17,8 +51,7 @@
       "sampleQueryUrl": "https://api.base-search.net/cgi-bin/BaseHttpSearchInterface.fcgi?func=PerformSearch&query=education&format=json",
       "emailRecipient": "ashley.e.cribb@gmail.com",
       "notes": "Exemplary coverage of European institutional repositories and university doctoral theses not indexed in commercial databases.",
-      "proposedAt": "2026-09-10T10:27:41.663Z",
-      "approvalToken": "approve_base_search_1789036061663_kcfop4"
+      "proposedAt": "2026-09-10T10:27:41.663Z"
     },
     {
       "id": "scielo",
@@ -50,8 +83,8 @@
       "recordCount": "3.6M+ Documents (1.2M Full-Text)",
       "officialUrl": "https://hal.science",
       "status": "discovered",
-      "pingStatus": "online",
-      "pingLatencyMs": 215,
+      "pingStatus": "offline",
+      "pingLatencyMs": 0,
       "sampleQueryUrl": "https://api.archives-ouvertes.fr/search/?q=artificial+intelligence&wt=json",
       "emailRecipient": "ashley.e.cribb@gmail.com",
       "notes": "Critical source for doctoral students seeking European university dissertations and national research agency grant outputs."

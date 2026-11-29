@@ -54,12 +54,12 @@ export interface EmbedRouterOptions {
 }
 
 export function createEmbedderFromEnv(llm?: Pick<LLMService, "embedBatch">): TextEmbedder {
-  const provider = (process.env.EMBED_PROVIDER || "local").toLowerCase();
-  if (provider === "gemini") {
-    if (!llm) throw new Error("EMBED_PROVIDER=gemini needs the LLM service");
-    return createGeminiEmbedder(llm);
+  const provider = (process.env.EMBED_PROVIDER || "gemini").toLowerCase();
+  if (provider === "local") {
+    return createLocalEmbedder();
   }
-  return createLocalEmbedder();
+  if (!llm) throw new Error("EMBED_PROVIDER=gemini needs the LLM service");
+  return createGeminiEmbedder(llm);
 }
 
 export function validateEmbedBody(body: any): { error?: string; query?: string; documents?: { id?: string; text: string }[] } {

@@ -1,11 +1,11 @@
 /**
  * Text embedders behind POST /api/embed.
  *
- *  - "local" (default): an open model run on this server with @huggingface/transformers (ONNX Runtime).
- *    Default BAAI/bge-small-en-v1.5 (384 dims, ~130 MB fp32). Loaded once, lazily, then reused. No Gemini quota.
- *  - "gemini": gemini-embedding-2-preview through the existing server-side LLM service (spends Gemini quota).
+ *  - "gemini" (default): gemini-embedding-2-preview through the existing server-side LLM service.
+ *  - "local" (optional): an open model run on this server with @huggingface/transformers (ONNX Runtime),
+ *    loaded dynamically only when EMBED_PROVIDER=local and the package is installed.
  *
- * Env: EMBED_PROVIDER=local|gemini, EMBED_LOCAL_MODEL, EMBED_LOCAL_DTYPE (fp32|fp16|q8), EMBED_MODEL_CACHE_DIR.
+ * Env: EMBED_PROVIDER=gemini|local, EMBED_LOCAL_MODEL, EMBED_LOCAL_DTYPE (fp32|fp16|q8), EMBED_MODEL_CACHE_DIR.
  */
 import type { LLMService } from "../llm";
 
@@ -38,7 +38,16 @@ export interface LocalEmbedderOptions {
 }
 
 async function defaultLoadPipeline(model: string, dtype: string, cacheDir?: string) {
-  const { pipeline, env } = await import("@huggingface/transformers");
+  const transformersPkg = "@huggingface/transformers";
+  let mod: any;
+  try {
+    mod = await import(/* @vite-ignore */ transformersPkg);
+  } catch {
+    throw new Error(
+      "EMBED_PROVIDER=local requires the optional @huggingface/transformers package. Install it or use EMBED_PROVIDER=gemini."
+    );
+  }
+  const { pipeline, env } = mod;
   if (cacheDir) env.cacheDir = cacheDir;
   try {
     return (await pipeline("feature-extraction", model, { dtype: dtype as any })) as any;

@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import { 
     X, 
     Download, 
@@ -85,28 +84,21 @@ export const PackDetailModal: React.FC<PackDetailModalProps> = ({
             ? 'bg-rose-50 text-rose-800 border-rose-200 animate-pulse' 
             : 'bg-amber-50 text-amber-800 border-amber-200';
 
-    return (
-        <AnimatePresence>
-            {isOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-                    {/* Backdrop */}
-                    <motion.div
-                        initial={{ opacity: 0 }}
-                        animate={{ opacity: 1 }}
-                        exit={{ opacity: 0 }}
-                        onClick={onClose}
-                        className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
-                    />
+    if (!isOpen) return null;
 
-                    {/* Modal Card Pane */}
-                    <motion.div
-                        initial={{ opacity: 0, scale: 0.95, y: 15 }}
-                        animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={{ opacity: 0, scale: 0.95, y: 15 }}
-                        transition={{ type: 'spring', duration: 0.5 }}
-                        className="relative bg-white w-full max-w-5xl h-[85vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-200"
-                        id={`pack-modal-${pack.manifest.id}`}
-                    >
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            {/* Backdrop */}
+            <div
+                onClick={onClose}
+                className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm animate-fade-in"
+            />
+
+            {/* Modal Card Pane */}
+            <div
+                className="relative bg-white w-full max-w-5xl h-[85vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-200 animate-slide-up"
+                id={`pack-modal-${pack.manifest.id}`}
+            >
                         {/* Header Banner */}
                         <div className="p-6 md:p-8 border-b border-slate-100 flex items-start justify-between gap-6 shrink-0 bg-slate-50/55">
                             <div className="space-y-3 max-w-3xl">
@@ -504,25 +496,18 @@ export const PackDetailModal: React.FC<PackDetailModalProps> = ({
                         </div>
 
                         {/* Floating toast notification wrapper inside modal bounds */}
-                        <AnimatePresence>
-                            {toastMessage && (
-                                <motion.div 
-                                    initial={{ opacity: 0, y: 10, scale: 0.95 }}
-                                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                                    exit={{ opacity: 0, y: 10, scale: 0.95 }}
-                                    className="absolute bottom-6 right-6 bg-slate-950 text-white border border-slate-805 border-slate-850 px-5 py-3 rounded-2xl flex items-center gap-2 shadow-2xl z-50 text-[10.5px] uppercase tracking-wider font-extrabold"
-                                >
-                                    <Check className="w-4 h-4 text-emerald-400 shrink-0 animate-bounce" />
-                                    <span>{toastMessage}</span>
-                                    <button onClick={() => setToastMessage(null)} className="ml-3 text-slate-405 hover:text-slate-10 text-slate-400 hover:text-white shrink-0">
-                                        <X className="w-3.5 h-3.5" />
-                                    </button>
-                                </motion.div>
-                            )}
-                        </AnimatePresence>
-                    </motion.div>
+                        {toastMessage && (
+                            <div
+                                className="absolute bottom-6 right-6 bg-slate-950 text-white border border-slate-805 border-slate-850 px-5 py-3 rounded-2xl flex items-center gap-2 shadow-2xl z-50 text-[10.5px] uppercase tracking-wider font-extrabold animate-slide-up"
+                            >
+                                <Check className="w-4 h-4 text-emerald-400 shrink-0 animate-bounce" />
+                                <span>{toastMessage}</span>
+                                <button onClick={() => setToastMessage(null)} className="ml-3 text-slate-405 hover:text-slate-10 text-slate-400 hover:text-white shrink-0">
+                                    <X className="w-3.5 h-3.5" />
+                                </button>
+                            </div>
+                        )}
+                    </div>
                 </div>
-            )}
-        </AnimatePresence>
     );
 };

@@ -56,10 +56,10 @@ async function startServer() {
   // enforces its own body limit and same-origin policy. The API key stays server-side.
   app.use("/api/gemini", createGeminiProxyRouter());
 
-  // Search-result embeddings (POST /api/embed): a local open model by default (EMBED_PROVIDER=local), so scoring
-  // never spends Gemini quota. Same-origin only, own rate limit and body cap. Loads the model in the background
-  // at startup so the first search does not wait for it (EMBED_WARMUP=0 to skip).
-  const embedder = createEmbedderFromEnv((process.env.EMBED_PROVIDER || "local").toLowerCase() === "gemini" ? createLLMService() : undefined);
+  // Search-result embeddings (POST /api/embed): uses Gemini embeddings by default (EMBED_PROVIDER=gemini)
+  // to keep the production bundle lightweight. Set EMBED_PROVIDER=local if @huggingface/transformers is installed.
+  const embedProvider = (process.env.EMBED_PROVIDER || "gemini").toLowerCase();
+  const embedder = createEmbedderFromEnv(embedProvider === "local" ? undefined : createLLMService());
   app.use("/api/embed", createEmbedRouter({ embedder }));
   if (process.env.EMBED_WARMUP !== "0" && "warmup" in embedder) {
     const t0 = Date.now();

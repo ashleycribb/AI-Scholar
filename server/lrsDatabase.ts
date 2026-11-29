@@ -1,7 +1,7 @@
 import path from 'path';
 import fs from 'fs';
+import { createRequire } from 'module';
 import { DatabaseSync } from 'node:sqlite';
-import duckdb from 'duckdb';
 
 import { dataFile, SERVER_DATA_FILES } from './dataDir';
 
@@ -359,10 +359,13 @@ let duckDbInstance: any = null;
 
 if (ENABLE_DUCKDB_ANALYTICS) {
   try {
+    const require = createRequire(import.meta.url);
+    const duckdbPkg = 'duckdb';
+    const duckdb = require(duckdbPkg);
     duckDbInstance = new duckdb.Database(duckDbPath);
     console.log('[DuckDB Analytics] Read-only analytics engine enabled at:', duckDbPath);
   } catch (err: any) {
-    console.warn('[DuckDB Analytics] Failed to initialize analytics engine:', err.message);
+    console.warn('[DuckDB Analytics] Optional duckdb package unavailable or failed to initialize:', err?.message || err);
   }
 }
 

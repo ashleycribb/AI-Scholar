@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import { ShieldCheck, ShieldAlert, Cpu, Database, ChevronRight, Activity } from 'lucide-react';
 import { mcpService } from '../services/mcpService';
 

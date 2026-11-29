@@ -12,7 +12,17 @@ import { createLocalEmbedder } from "./embedders";
 import { scoreProgressively, semanticScorePapers, type EmbedFn } from "../../services/embeddingService";
 import type { ResearchPaper } from "../../types";
 
-const skip = process.env.SKIP_LOCAL_MODEL_TESTS === "1";
+import { createRequire } from "module";
+
+let hasLocalTransformers = false;
+try {
+  createRequire(import.meta.url).resolve("@huggingface/transformers");
+  hasLocalTransformers = true;
+} catch {
+  hasLocalTransformers = false;
+}
+
+const skip = process.env.SKIP_LOCAL_MODEL_TESTS === "1" || !hasLocalTransformers;
 // 5 s is the target on a developer machine (about 1.5 s measured). Shared CI runners are ~3x slower on CPU
 // inference even after the warm-up below (PR #161's run measured 5011 ms), so CI gets a margin.
 const TIME_LIMIT_MS = process.env.CI ? 8000 : 5000;

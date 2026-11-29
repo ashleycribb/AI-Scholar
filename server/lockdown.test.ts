@@ -414,18 +414,40 @@ describe("unit: delete targets and DuckDB delete statement", () => {
     expect(sql).not.toContain("OR 1=1");
     expect(sql).not.toContain("LIKE");
     expect(sql.match(/\?/g)!.length).toBe(params.length);
-    const duckdb = (await import("duckdb")).default;
-    const db = new duckdb.Database(":memory:");
-    const run = (q: string, ...a: any[]) => new Promise<any>((res, rej) => db.run(q, ...a, (e: any) => (e ? rej(e) : res(null))));
-    const all = (q: string) => new Promise<any[]>((res, rej) => db.all(q, (e: any, r: any) => (e ? rej(e) : res(r))));
-    await run("CREATE TABLE xapi_audit_trail (session_uuid VARCHAR, agent_name VARCHAR, timestamp VARCHAR, xapi_payload VARCHAR)");
-    await run(`INSERT INTO xapi_audit_trail VALUES ('s','alice','t','{"actor":{"name":"alice","mbox":"mailto:alice@x.io"}}'),('s','bob','t','{"actor":{"name":"bob"}}'),('s','bobby','t','{"actor":{"name":"bobby"}}')`);
-    const del = buildDuckDbDelete(["%"]);
-    await run(del.sql, ...del.params);
-    expect((await all("SELECT count(*) c FROM xapi_audit_trail"))[0].c).toBe(3n);
-    const del2 = buildDuckDbDelete(["mailto:alice@x.io", "bob"]);
-    await run(del2.sql, ...del2.params);
-    expect((await all("SELECT agent_name FROM xapi_audit_trail")).map(r => r.agent_name)).toEqual(["bobby"]);
+
+    let duckdbMod: any = null;
+    try {
+      const pkg = "duckdb";
+      duckdbMod = (await import(/* @vite-ignore */ pkg)).default;
+    } catch {
+      duckdbMod = null;
+    }
+
+    if (duckdbMod) {
+      const db = new duckdbMod.Database(":memory:");
+      const run = (q: string, ...a: any[]) => new Promise<any>((res, rej) => db.run(q, ...a, (e: any) => (e ? rej(e) : res(null))));
+      const all = (q: string) => new Promise<any[]>((res, rej) => db.all(q, (e: any, r: any) => (e ? rej(e) : res(r))));
+      await run("CREATE TABLE xapi_audit_trail (session_uuid VARCHAR, agent_name VARCHAR, timestamp VARCHAR, xapi_payload VARCHAR)");
+      await run(`INSERT INTO xapi_audit_trail VALUES ('s','alice','t','{"actor":{"name":"alice","mbox":"mailto:alice@x.io"}}'),('s','bob','t','{"actor":{"name":"bob"}}'),('s','bobby','t','{"actor":{"name":"bobby"}}')`);
+      const del = buildDuckDbDelete(["%"]);
+      await run(del.sql, ...del.params);
+      expect((await all("SELECT count(*) c FROM xapi_audit_trail"))[0].c).toBe(3n);
+      const del2 = buildDuckDbDelete(["mailto:alice@x.io", "bob"]);
+      await run(del2.sql, ...del2.params);
+      expect((await all("SELECT agent_name FROM xapi_audit_trail")).map(r => r.agent_name)).toEqual(["bobby"]);
+    } else {
+      // Run the exact same parameterized SQL shape against built-in node:sqlite (mapping json_extract_string -> json_extract)
+      const db = new DatabaseSync(":memory:");
+      db.exec("CREATE TABLE xapi_audit_trail (session_uuid TEXT, agent_name TEXT, timestamp TEXT, xapi_payload TEXT)");
+      db.exec(`INSERT INTO xapi_audit_trail VALUES ('s','alice','t','{"actor":{"name":"alice","mbox":"mailto:alice@x.io"}}'),('s','bob','t','{"actor":{"name":"bob"}}'),('s','bobby','t','{"actor":{"name":"bobby"}}')`);
+      const toSqlite = (q: string) => q.replaceAll("json_extract_string", "json_extract");
+      const del = buildDuckDbDelete(["%"]);
+      db.prepare(toSqlite(del.sql)).run(...del.params);
+      expect((db.prepare("SELECT count(*) c FROM xapi_audit_trail").get() as any).c).toBe(3);
+      const del2 = buildDuckDbDelete(["mailto:alice@x.io", "bob"]);
+      db.prepare(toSqlite(del2.sql)).run(...del2.params);
+      expect((db.prepare("SELECT agent_name FROM xapi_audit_trail").all() as any[]).map(r => r.agent_name)).toEqual(["bobby"]);
+    }
   });
 });
 
