@@ -2818,6 +2818,15 @@ const App: React.FC = () => {
             settings={userSettings} 
             onSave={setUserSettings} 
             user={user}
+            onOpenBridgesModal={() => {
+                setShowConnections(false);
+                setShowBridgesModal(true);
+            }}
+            onOpenWorkspaceBridge={() => {
+                setShowConnections(false);
+                setWorkspaceTab('bridge');
+                setActiveNav('queue');
+            }}
         />
         <LrsTelemetryModal isOpen={showLrsInspector} onClose={() => setShowLrsInspector(false)} activeSessionUuid={scoutSessionUuid} user={user} />
         <InfoModal isOpen={showAbout} onClose={() => setShowAbout(false)} title="About Scholar Explorer">
