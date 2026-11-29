@@ -1,60 +1,22 @@
 
-import type { ResearchPaper, CitationStyle, ModelDefinition, CitationStats } from '../types';
+import type { ResearchPaper, CitationStyle, ModelDefinition, CitationStats, SciteTally } from '../types';
+import { sciteService } from './sciteService';
+import { exportToBibTeX } from '../utils/sourceExport';
 import * as geminiService from './geminiService';
 import * as crossrefService from './crossrefService';
 
-let citeConstructorPromise: Promise<any> | null = null;
-
-const getCiteConstructor = (): Promise<any> => {
-    if (citeConstructorPromise) {
-        return citeConstructorPromise;
-    }
-
-    citeConstructorPromise = new Promise((resolve, reject) => {
-        const POLLING_INTERVAL_MS = 100;
-        const MAX_WAIT_MS = 3000;
-        let totalWait = 0;
-
-        const pollForCite = setInterval(() => {
-            // @ts-ignore
-            const GlobalCite = window.Cite;
-            const isReady = typeof GlobalCite === 'function' &&
-                            GlobalCite.plugins?.output?.has('ris') &&
-                            GlobalCite.plugins?.csl?.templates?.has('apa');
-
-            if (isReady) {
-                clearInterval(pollForCite);
-                resolve(GlobalCite);
-            } else {
-                totalWait += POLLING_INTERVAL_MS;
-                if (totalWait >= MAX_WAIT_MS) {
-                    clearInterval(pollForCite);
-                    console.warn("Citation.js failed to load within timeout. Falling back to AI.");
-                    resolve(null);
-                }
-            }
-        }, POLLING_INTERVAL_MS);
-    });
-
-    return citeConstructorPromise;
+// citation-js is bundled from npm (pinned 0.7.6), not loaded from a CDN.
+const getCiteConstructor = async (): Promise<any> => {
+    const core: any = await import('@citation-js/core');
+    await import('@citation-js/plugin-csl');
+    await import('@citation-js/plugin-ris');
+    return core.Cite;
 };
 
 /**
- * Generates professional-grade BibTeX entries.
+ * BibTeX for one paper: the same writer as the export bundle (utils/sourceExport.ts). Missing fields are omitted.
  */
-export const generateBibTeX = (paper: ResearchPaper): string => {
-    const firstAuthor = paper.authorList?.[0]?.name || (typeof paper.authors === 'string' && paper.authors ? paper.authors.split(',')[0] : 'Unknown');
-    const primaryAuthor = firstAuthor.trim().split(' ').pop() || 'Unknown';
-    const citeKey = `${primaryAuthor.toLowerCase().replace(/[^a-z0-9]/g, '')}${paper.year || new Date().getFullYear()}`;
-    return `@article{${citeKey},
-  title = {${(paper.title || 'Untitled').replace(/[{}]/g, '')}},
-  author = {${typeof paper.authors === 'string' ? paper.authors : firstAuthor}},
-  year = {${paper.year || new Date().getFullYear()}},
-  journal = {${paper.journal || paper.enrichmentSource || 'Scholarly Repository'}},
-  doi = {${paper.doi || ''}},
-  url = {${paper.sourceURL || (paper.doi ? `https://doi.org/${paper.doi}` : '')}}
-}`;
-};
+export const generateBibTeX = (paper: ResearchPaper): string => exportToBibTeX([paper]).trimEnd();
 
 /**
  * Instant deterministic citation generator for zero-latency scholar copying.
@@ -64,28 +26,29 @@ export const formatInstantCitation = (paper: ResearchPaper, style: CitationStyle
         return generateBibTeX(paper);
     }
 
-    const authors = (paper.authors || 'Unknown Author').trim();
-    const year = paper.year || new Date().getFullYear();
+    // Missing stays missing: no author -> the title leads (APA/MLA practice), no year -> "n.d.", no venue -> omitted.
     const title = (paper.title || 'Untitled').trim().replace(/\.$/, '');
-    const venue = paper.journal || paper.enrichmentSource || 'Peer-Reviewed Literature';
+    const authors = (paper.authors || '').trim() || title;
+    const year = paper.year || 'n.d.';
+    const venue = paper.journal || '';
     const doiUrl = paper.doi ? `https://doi.org/${paper.doi}` : (paper.sourceURL || '');
 
     switch (style) {
         case 'apa':
             // APA 7th Edition: Author, A. A. (Year). Title. Journal. https://doi.org/...
-            return `${authors} (${year}). ${title}. ${venue}.${doiUrl ? ` ${doiUrl}` : ''}`;
+            return `${authors} (${year}). ${title}.${venue ? ` ${venue}.` : ''}${doiUrl ? ` ${doiUrl}` : ''}`;
         
         case 'chicago':
             // Chicago 17th: Author. Year. "Title." Journal. https://doi.org/...
-            return `${authors}. ${year}. "${title}." ${venue}.${doiUrl ? ` ${doiUrl}` : ''}`;
+            return `${authors}. ${year}. "${title}."${venue ? ` ${venue}.` : ''}${doiUrl ? ` ${doiUrl}` : ''}`;
         
         case 'mla':
             // MLA 9th: Author. "Title." Journal, Year. doi:...
-            return `${authors}. "${title}." ${venue}, ${year}.${paper.doi ? ` https://doi.org/${paper.doi}` : (doiUrl ? ` ${doiUrl}` : '')}`;
+            return `${authors}. "${title}."${venue ? ` ${venue},` : ''} ${year}.${paper.doi ? ` https://doi.org/${paper.doi}` : (doiUrl ? ` ${doiUrl}` : '')}`;
 
         case 'harvard':
             // Harvard: Author, Year. Title. Journal. Available at: URL.
-            return `${authors}, ${year}. ${title}. ${venue}.${doiUrl ? ` Available at: ${doiUrl}` : ''}`;
+            return `${authors}, ${year}. ${title}.${venue ? ` ${venue}.` : ''}${doiUrl ? ` Available at: ${doiUrl}` : ''}`;
 
         case 'ieee':
             // IEEE: Author, "Title," Journal, Year.
@@ -96,7 +59,7 @@ export const formatInstantCitation = (paper: ResearchPaper, style: CitationStyle
             return `${authors}. ${title}. ${venue}. ${year}.${doiUrl ? ` Available from: ${doiUrl}` : ''}`;
 
         default:
-            return `${authors} (${year}). ${title}. ${venue}.`;
+            return `${authors} (${year}). ${title}.${venue ? ` ${venue}.` : ''}`;
     }
 };
 
@@ -112,12 +75,8 @@ const sanitizeCslData = (data: any): any => {
         });
     } else if (typeof data.author === 'string') {
         data.author = [{ literal: data.author }];
-    } else {
-        data.author = [{ literal: 'Unknown Author' }];
     }
-    if (!data.issued || !data.issued['date-parts'] || !Array.isArray(data.issued['date-parts'][0]) || data.issued['date-parts'][0].length === 0) {
-        data.issued = { 'date-parts': [[new Date().getFullYear()]] };
-    }
+    // No author or date is invented: citation-js renders a missing author or "n.d." from the absent fields.
     return data;
 };
 
@@ -288,21 +247,75 @@ export const downloadMetadataExport = (
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
-export async function analyzeCitations(doi: string): Promise<CitationStats> {
-  try {
-    const response = await fetch(`https://api.semanticscholar.org/graph/v1/paper/DOI:${encodeURIComponent(doi)}?fields=citationCount`);
-    if (!response.ok) return { total: 0, supportCount: 0, contradictCount: 0, supportRatio: 0.5 };
-    const data = await response.json();
-    const total = data?.citationCount || 0;
-    const supportCount = Math.round(total * 0.7);
-    const contradictCount = Math.round(total * 0.05);
-    return {
-      total,
-      supportCount,
-      contradictCount,
-      supportRatio: total === 0 ? 0.5 : (supportCount - contradictCount) / Math.max(1, total)
-    };
-  } catch (e) {
-    return { total: 0, supportCount: 0, contradictCount: 0, supportRatio: 0.5 };
+/** Intent counts are unknown; no citation-intent check ran or the source had nothing to report. */
+export const UNAVAILABLE_CITATION_STATS: CitationStats = {
+  total: null,
+  supportCount: null,
+  contradictCount: null,
+  supportRatio: null,
+  source: 'unavailable',
+};
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Build citation-intent stats from a real scite.ai tally.
+ * supportRatio is supporting / (supporting + contrasting) when that sum is > 0;
+ * it is null when both counts are 0 (no intent citations, not a 50% default).
+ * Mentions are not part of the ratio. Missing numeric fields are treated as unavailable.
+ */
+export function citationStatsFromSciteTally(tally: SciteTally): CitationStats | null {
+  if (!tally || !isFiniteNumber(tally.supporting) || !isFiniteNumber(tally.contrasting)) {
+    return null;
   }
+  const supportCount = tally.supporting;
+  const contradictCount = tally.contrasting;
+  const intentTotal = supportCount + contradictCount;
+  const total = isFiniteNumber(tally.total) ? tally.total : (intentTotal > 0 ? intentTotal : null);
+  return {
+    total,
+    supportCount,
+    contradictCount,
+    supportRatio: intentTotal > 0 ? supportCount / intentTotal : null,
+    source: 'scite',
+  };
+}
+
+async function fetchSemanticScholarCitationTotal(doi: string): Promise<number | null> {
+  try {
+    const response = await fetch(
+      `https://api.semanticscholar.org/graph/v1/paper/DOI:${encodeURIComponent(doi)}?fields=citationCount`
+    );
+    if (!response.ok) return null;
+    const data = await response.json();
+    return isFiniteNumber(data?.citationCount) ? data.citationCount : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Supporting / contrasting counts come only from a real citation-intent source
+ * (currently scite.ai, already integrated). Semantic Scholar's citationCount is a
+ * total only — it is never turned into 70%/5% intent counts. On failure or with
+ * no intent source, counts are null and source is 'unavailable'.
+ */
+export async function analyzeCitations(doi: string, existingTally?: SciteTally | null): Promise<CitationStats> {
+  const tally = existingTally ?? (doi ? await sciteService.getTally(doi) : null);
+  const fromScite = tally ? citationStatsFromSciteTally(tally) : null;
+  if (fromScite) {
+    if (fromScite.total == null && doi) {
+      const total = await fetchSemanticScholarCitationTotal(doi);
+      return { ...fromScite, total };
+    }
+    return fromScite;
+  }
+
+  const total = doi ? await fetchSemanticScholarCitationTotal(doi) : null;
+  return {
+    ...UNAVAILABLE_CITATION_STATS,
+    total,
+  };
 }

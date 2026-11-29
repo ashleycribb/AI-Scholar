@@ -1,4 +1,5 @@
 import type { ResearchPaper } from '../types';
+import { stableRecordId } from '../utils/workIds';
 import { getCache, setCache } from '../utils/cache';
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -34,13 +35,13 @@ export const searchDissertations = async (
 
     const dissertations: DissertationItem[] = items.map(item => {
       const title = item.title?.[0] ? item.title[0].replace(/<[^>]+>/g, '').trim() : 'Doctoral Dissertation';
-      const author = (item.author || []).map((a: any) => `${a.given || ''} ${a.family || ''}`.trim()).filter(Boolean).join(', ') || 'Doctoral Candidate';
+      const author = (item.author || []).map((a: any) => `${a.given || ''} ${a.family || ''}`.trim()).filter(Boolean).join(', ') || '';
       const dateParts = item.published?.['date-parts']?.[0] || item.created?.['date-parts']?.[0];
-      const year = dateParts?.[0] || new Date().getFullYear();
+      const year = dateParts?.[0] || undefined;
       const institution = item.publisher || item['container-title']?.[0] || 'University Archive';
 
       return {
-        id: `dissertation:${item.DOI || Math.random().toString(36).substring(2, 9)}`,
+        id: stableRecordId('dissertation', item.DOI, { title: item.title?.[0], authors: author, year: dateParts?.[0], raw: item }),
         title,
         author,
         year,

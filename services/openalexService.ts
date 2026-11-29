@@ -2,46 +2,26 @@
 import type { ResearchPaper, AdvancedSearchOptions, AuthorProfile } from '../types';
 import { createPaperId } from './extensionService';
 import { getCache, setCache } from '../utils/cache';
+import { deinvertAbstract } from './utils';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for search
 const METADATA_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for specific DOI lookups
 
-/**
- * Reconstructs a readable abstract string from OpenAlex's inverted index format.
- */
-function deinvertAbstract(invertedAbstract: { [key: string]: number[] }): string {
-    if (!invertedAbstract) return '';
-    const abstractArray: string[] = [];
-    let maxIndex = -1;
-    for (const word in invertedAbstract) {
-        for (const pos of invertedAbstract[word]) {
-            if (pos > maxIndex) maxIndex = pos;
-        }
-    }
-    if (maxIndex > -1) {
-        abstractArray.length = maxIndex + 1;
-        abstractArray.fill('');
-    }
-    for (const word in invertedAbstract) {
-        for (const pos of invertedAbstract[word]) {
-            abstractArray[pos] = word;
-        }
-    }
-    return abstractArray.join(' ').trim();
-}
-
-const mapOpenAlexWorkToResearchPaper = (work: any, allowShortAbstract = false): ResearchPaper | null => {
+export const mapOpenAlexWorkToResearchPaper = (work: any, allowShortAbstract = false): ResearchPaper | null => {
     const abstract = work.abstract_inverted_index 
         ? deinvertAbstract(work.abstract_inverted_index) 
-        : 'No abstract available for this paper.';
+        : '';
     
     if (!allowShortAbstract && (!abstract || abstract.length < 50)) return null;
 
-    const authorList: AuthorProfile[] = (work.authorships || []).map((a: any) => ({
-        id: a.author?.id?.replace('https://openalex.org/', '') || undefined,
-        name: a.author?.display_name || 'Unknown Author',
-        orcid: a.author?.orcid?.replace('https://orcid.org/', '') || undefined
-    }));
+    // Authors without a name are left out rather than labelled 'Unknown Author'.
+    const authorList: AuthorProfile[] = (work.authorships || [])
+        .filter((a: any) => typeof a.author?.display_name === 'string' && a.author.display_name.trim())
+        .map((a: any) => ({
+            id: a.author?.id?.replace('https://openalex.org/', '') || undefined,
+            name: a.author.display_name.normalize('NFC'),
+            orcid: a.author?.orcid?.replace('https://orcid.org/', '') || undefined
+        }));
 
     const doi = work.doi ? work.doi.replace('https://doi.org/', '') : undefined;
     const journal = work.primary_location?.source?.display_name || undefined;
@@ -54,15 +34,15 @@ const mapOpenAlexWorkToResearchPaper = (work: any, allowShortAbstract = false): 
     const uniqueConcepts = Array.from(new Set(rawConcepts)).slice(0, 8);
 
     const paperData: Omit<ResearchPaper, 'id'> = {
-        title: work.title || work.display_name || 'Untitled Scholarly Work',
-        authors: authorList.length > 0 ? authorList.map(a => a.name).join(', ') : 'Unknown Author',
+        title: (work.title || work.display_name || '').normalize('NFC'),
+        authors: authorList.length > 0 ? authorList.map(a => a.name).join(', ') : '',
         authorList,
-        year: work.publication_year || 0,
+        year: work.publication_year || undefined,
         abstract,
         openalex_id: openalexId,
         sourceURL: work.doi ? `https://doi.org/${work.doi.replace('https://doi.org/', '')}` : work.id,
         pdfURL: work.primary_location?.pdf_url || undefined,
-        citations: work.cited_by_count ?? 0,
+        citations: typeof work.cited_by_count === 'number' ? work.cited_by_count : undefined,
         doi,
         journal,
         isOpenAccess: work.open_access?.is_oa || false,
@@ -276,7 +256,7 @@ export const fetchOpenAlexCitationGraph = async (paper: {
                 doi: wDoi,
                 title: w.title || w.display_name || 'Untitled Work',
                 authors,
-                year: w.publication_year || 0,
+                year: w.publication_year || undefined,
                 citations: w.cited_by_count ?? 0,
                 sourceURL: wDoi ? `https://doi.org/${wDoi}` : (w.id || undefined)
             };

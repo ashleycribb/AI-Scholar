@@ -1,4 +1,5 @@
 import type { OpenAireProject, ResearchPaper } from '../types';
+import { stableRecordId } from '../utils/workIds';
 import { getCache, setCache } from '../utils/cache';
 
 const OPENAIRE_API_BASE = 'https://api.openaire.eu/search';
@@ -61,7 +62,7 @@ export const searchOpenAireProjects = async (
       const funderObj = metadata.fundingtree?.funder || {};
       
       const rawId = metadata.id || item.header?.['dri:objIdentifier'];
-      const safeId = extractString(rawId) || `openaire-project-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 7)}`;
+      const safeId = extractString(rawId) || stableRecordId('openaire-project', '', { raw: metadata });
       const title = extractString(metadata.title, 'Untitled Grant Agreement');
       const code = extractString(metadata.code) || extractString(metadata.grantAgreementNumber) || 'N/A';
       const acronym = extractString(metadata.acronym) || undefined;
@@ -130,25 +131,25 @@ export const searchOpenAirePublications = async (
 
       const authorsRaw = meta.creator || [];
       const authorsArr = Array.isArray(authorsRaw) ? authorsRaw : [authorsRaw];
-      const authors = authorsArr.map((a: any) => extractString(a?.['$'] || a?.name || a)).filter(Boolean).join(', ') || 'OpenAIRE Contributor';
+      const authors = authorsArr.map((a: any) => extractString(a?.['$'] || a?.name || a)).filter(Boolean).join(', ') || '';
 
       const title = extractString(meta.title, 'Untitled OpenAIRE Work');
       const yearRaw = extractString(meta.dateofacceptance) || extractString(meta.publicationYear);
-      let year = new Date().getFullYear();
+      let year: number | undefined;
       if (yearRaw) {
         const parsed = parseInt(yearRaw.slice(0, 4), 10);
         if (Number.isFinite(parsed) && parsed > 1800) {
           year = parsed;
         }
       }
-      const description = extractString(meta.description, 'Open science publication indexed in European OpenAIRE Graph.');
+      const description = extractString(meta.description, '');
 
       const rawObjId = item.header?.['dri:objIdentifier'];
       let safeObjId = extractString(rawObjId);
       if (!safeObjId || safeObjId === '[object Object]') {
         safeObjId = (typeof doi === 'string' && doi && doi !== '[object Object]')
           ? doi
-          : `pub-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 7)}`;
+          : stableRecordId('openaire', '', { title: meta.title, year, raw: meta });
       }
 
       return {

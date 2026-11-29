@@ -195,9 +195,12 @@ export const PaperCard: React.FC<PaperCardProps> = ({ paper, isSelected, onSelec
                                 <div className="h-3 bg-slate-200 rounded w-5/6" />
                             </div>
                         ) : (
-                            <p className="text-sm text-slate-700 leading-relaxed italic">
-                                {paper.laymanSummary}
-                            </p>
+                            <>
+                                <p className="text-sm text-slate-700 leading-relaxed italic">
+                                    {paper.laymanSummary}
+                                </p>
+                                {paper.laymanSummaryModel && <p className="text-[11px] text-slate-500 mt-1">AI summary by {paper.laymanSummaryModel}</p>}
+                            </>
                         )}
                     </div>
                 )}
@@ -208,7 +211,7 @@ export const PaperCard: React.FC<PaperCardProps> = ({ paper, isSelected, onSelec
                 <div className="mb-6 p-4 bg-slate-50 rounded-xl border border-slate-100 group-hover:bg-white group-hover:border-slate-200 transition-all">
                     <div className="flex items-center gap-2 mb-2">
                         <SparklesIcon className="w-3.5 h-3.5 text-slate-900" />
-                        <span className="micro-label">Relevance Insight</span>
+                        <span className="micro-label">Closest passage to your search</span>
                     </div>
                     <p className="text-sm text-slate-600 leading-relaxed">
                         "...<HighlightedText text={topHighlight.text} keywords={titleKeywords} />..."

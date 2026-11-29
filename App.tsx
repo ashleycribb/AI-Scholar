@@ -33,6 +33,17 @@ import { Header } from './components/Header';
 import { InitialSearchScreen } from './components/InitialSearchScreen';
 import { SearchForm } from './components/SearchForm';
 import { ResearcherWorkspace } from './components/ResearcherWorkspace';
+import { SaveStatusBanner } from './components/SaveStatusBanner';
+import { reportFailed } from './services/saveStatus';
+import { saveAccountCopy, saveQueueChanges } from './services/workspaceSaves';
+import { derivedRecord, putDerived } from './services/derivedCache';
+import { buildDiscoveryContract } from './services/discoveryContract';
+import { createExportBundle, downloadBytes } from './services/exportBundleDownload';
+import { importExportBundle } from './services/importBundle';
+import { addToQueue, queueContains, removeFromQueue } from './services/selectionQueue';
+import { aliasKey } from './utils/workIds';
+import { researcherEventsFromLog, type ResearcherEvent } from './services/researcherDecisions';
+import { appendWorkspaceRecords, diffQueue, loadWorkspace, readWorkspaceLog, requestPersistentStorage, snapshotPaper, subscribeWorkspaceLog } from './services/localWorkspaceLog';
 import { ExportSnapshotModal } from './components/ExportSnapshotModal';
 import { ResultsDisplay } from './components/ResultsDisplay';
 import { PaperDetails } from './components/PaperDetails';
@@ -139,7 +150,7 @@ const createDefaultExecutionState = (): SystemExecutionState => ({
         semantic_scoring: {
             id: 'semantic_scoring',
             label: 'AI Relevance',
-            sublabel: 'Neural embedding & ranking',
+            sublabel: 'Match to search term: keywords, then meaning',
             status: 'pending'
         },
         scite_citations: {
@@ -194,6 +205,9 @@ import {
     downloadFallbackSnapshot, 
     buildScholarExportBaseName,
     DEFAULT_TARGET_DB,
+    isLiveLabHandoffAvailable,
+    HOSTED_LAB_DOWNLOAD_LABEL,
+    HOSTED_LAB_HANDOFF_HINT,
     type S3ASnapshotPayload
 } from './services/s3aBridgeService';
 
@@ -231,16 +245,21 @@ const App: React.FC = () => {
   const [showS3AInspector, setShowS3AInspector] = useState(false);
 
   useEffect(() => {
-    const verify = () => checkS3ALocalHealth().then(setIsLocalLabOnline).catch(() => setIsLocalLabOnline(false));
-    verify();
-    const interval = setInterval(verify, 8000);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    if (isLiveLabHandoffAvailable()) {
+      const verify = () => checkS3ALocalHealth().then(setIsLocalLabOnline).catch(() => setIsLocalLabOnline(false));
+      verify();
+      interval = setInterval(verify, 8000);
+    } else {
+      setIsLocalLabOnline(false);
+    }
     
     // Initialize or restore S3A WASM Session
     initializeS3ASession().catch(e => console.error("S3A Session init error:", e));
     const unsub = subscribeS3AState(setS3AState);
 
     return () => {
-      clearInterval(interval);
+      if (interval) clearInterval(interval);
       unsub();
     };
   }, []);
@@ -285,8 +304,9 @@ const App: React.FC = () => {
   const [s3aSessionWarnings, setS3aSessionWarnings] = useState<string[]>([]);
   const [s3aExportError, setS3aExportError] = useState<string | null>(null);
 
-  const stagePaperInS3ASession = (paper: ResearchPaper) => {
-      writePaperToScholarPack(paper).then(res => {
+  const stagePaperInS3ASession = (paper: ResearchPaper, options?: { recordInclusionStatement?: boolean }) => {
+      // Every caller is a selection-queue add (search, scout approval, assistant, extension, or restoring the queue).
+      writePaperToScholarPack(paper, { ...options, researcherSelected: true }).then(res => {
           setS3aSessionWarnings(getSkippedPaperWarnings());
           if (res.skipped && res.warning) {
               setToastMessage(res.warning);
@@ -317,7 +337,9 @@ const App: React.FC = () => {
   const [hasMore, setHasMore] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [currentSearchOptions, setCurrentSearchOptions] = useState<AdvancedSearchOptions>({});
-  const [cachedQueryEmbedding, setCachedQueryEmbedding] = useState<number[] | null>(null);
+  // Scoring: keyword match on screen at once, upgraded in place to meaning + keyword match (services/embeddingService.ts).
+  // Bumped on every new search so late results from an earlier search never overwrite the current one.
+  const scoringRunRef = useRef(0);
   
   // --- SORTING ---
   const [sortConfig, setSortConfig] = useState<SortConfig>({ key: 'relevance', direction: 'desc' });
@@ -334,7 +356,83 @@ const App: React.FC = () => {
   const [workspacePapers, setWorkspacePapers] = useState<ResearchPaper[]>([]);
   const [projects, setProjects] = useState<Project[]>([{ id: 'default', name: 'General Research', color: 'blue' }]);
 
-  // --- S3A LRS WORKSPACE DOCUMENT STATE (ETag & Debounced 2s PUT) ---
+  // --- LOCAL-FIRST SELECTION QUEUE (source of truth; services/localWorkspaceLog.ts) ---
+  // The queue is rebuilt on load from an append-only IndexedDB log on this computer,
+  // signed in or not. Every later change is appended as queue.add / queue.remove.
+  const [localQueueReady, setLocalQueueReady] = useState(false);
+  const localRecordCountRef = useRef<number>(0);
+  const recordedQueueRef = useRef<ResearchPaper[]>([]);
+  const latestQueueRef = useRef<ResearchPaper[]>([]);
+  latestQueueRef.current = workspacePapers;
+  const queueWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    let cancelled = false;
+    requestPersistentStorage().then(result => {
+      if (result !== 'granted') {
+        // A refusal is normal: data is still saved locally, the browser may just evict it under storage pressure.
+        console.info(`[Local queue] Persistent storage not granted (${result}); saved data is best-effort.`);
+      }
+    });
+    loadWorkspace()
+      .then(ws => {
+        if (cancelled) return;
+        localRecordCountRef.current = ws.recordCount;
+        recordedQueueRef.current = ws.queue;
+        // Restage restored papers into the WASM session so a later .s3a export
+        // includes them. Not a new inclusion decision: no xAPI / Pass 1 statements.
+        ws.queue.forEach(p => stagePaperInS3ASession(p, { recordInclusionStatement: false }));
+        setWorkspacePapers(prev => {
+          const ids = new Set(ws.queue.map(p => p.id));
+          return [...ws.queue, ...prev.filter(p => !ids.has(p.id))];
+        });
+        setLocalQueueReady(true);
+      })
+      .catch(err => {
+        if (cancelled) return;
+        console.warn('[Local queue] Could not load the queue saved on this computer:', err);
+        setToastMessage('Could not open the selection queue saved on this computer. Changes may not be saved.');
+        setLocalQueueReady(true);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // The researcher's own events (selections, keep/drop decisions, notes) as they will appear in exports.
+  // Recorded with or without study consent; refreshed after every confirmed local write.
+  const [researcherEvents, setResearcherEvents] = useState<ResearcherEvent[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      readWorkspaceLog()
+        .then(records => { if (!cancelled) setResearcherEvents(researcherEventsFromLog(records)); })
+        .catch(err => console.warn('[Local log] Could not read events for export:', err));
+    };
+    refresh();
+    const unsubscribe = subscribeWorkspaceLog(refresh);
+    return () => { cancelled = true; unsubscribe(); };
+  }, []);
+
+  // Append queue changes to the local log, one write at a time. The recorded
+  // baseline only advances after IndexedDB confirms, so a failed write is
+  // retried with the next change instead of being silently dropped.
+  // A failure shows "Not saved" + Retry (components/SaveStatusBanner.tsx) until a write confirms.
+  const flushQueueToLocalLog = useCallback(() => {
+    queueWriteChainRef.current = queueWriteChainRef.current.then(async () => {
+      const target = latestQueueRef.current;
+      const written = await saveQueueChanges(recordedQueueRef.current, target, () => flushQueueToLocalLog());
+      if (written) {
+        recordedQueueRef.current = target;
+        localRecordCountRef.current += written;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!localQueueReady) return;
+    flushQueueToLocalLog();
+  }, [workspacePapers, localQueueReady, flushQueueToLocalLog]);
+
+  // --- S3A LRS WORKSPACE DOCUMENT STATE (secondary copy for signed-in users; ETag & Debounced 2s PUT) ---
   const workspaceEtagRef = useRef<string | null>(null);
   const isInitialWorkspaceLoadRef = useRef<boolean>(true);
   const workspaceDebounceTimerRef = useRef<any>(null);
@@ -344,13 +442,36 @@ const App: React.FC = () => {
       isInitialWorkspaceLoadRef.current = false;
       return;
     }
-    // Load workspace state from S3A LRS on open
+    if (!localQueueReady) return;
+    // Load the server copy. Local is the source of truth: server papers are only
+    // imported when this computer has no local records yet (first use on this device).
     getState(SCHOLAR_WORKSPACE_ACTIVITY_ID, SCHOLAR_WORKSPACE_STATE_ID)
       .then(res => {
         if (res && res.data) {
           workspaceEtagRef.current = res.etag;
-          if (Array.isArray(res.data.papers) && res.data.papers.length > 0) {
-            setWorkspacePapers(res.data.papers);
+          if (Array.isArray(res.data.papers) && res.data.papers.length > 0 && localRecordCountRef.current === 0) {
+            const serverPapers: ResearchPaper[] = res.data.papers;
+            queueWriteChainRef.current = queueWriteChainRef.current.then(async () => {
+              const current = latestQueueRef.current;
+              const toImport = addToQueue(current, serverPapers).added;
+              if (toImport.length === 0) return;
+              try {
+                await appendWorkspaceRecords(toImport.map(p => ({
+                  type: 'queue.add' as const,
+                  paperId: p.id,
+                  paper: snapshotPaper(p),
+                  origin: 'server-state-import' as const,
+                })));
+                recordedQueueRef.current = [...recordedQueueRef.current, ...toImport];
+                localRecordCountRef.current += toImport.length;
+              } catch (err) {
+                console.warn('[Local queue] Could not save the server copy on this computer:', err);
+                reportFailed('local-queue', 'Papers restored from your account could not be written to this browser\'s storage.', () => flushQueueToLocalLog());
+              }
+              // Restaged from the server copy: not a new inclusion decision.
+              toImport.forEach(p => stagePaperInS3ASession(p, { recordInclusionStatement: false }));
+              setWorkspacePapers(prev => addToQueue(prev, toImport).queue);
+            });
           }
           if (Array.isArray(res.data.projects) && res.data.projects.length > 0) {
             setProjects(res.data.projects);
@@ -364,7 +485,21 @@ const App: React.FC = () => {
         }
         isInitialWorkspaceLoadRef.current = false;
       });
-  }, [user]);
+  }, [user, localQueueReady]);
+
+  // Save the account copy (server state document). Only a confirmed 2xx counts as saved; a refusal, conflict or
+  // server error shows "Not saved" + Retry. Retry after a conflict re-reads the current ETag first: this computer's
+  // queue is the source of truth, the server holds a copy of it.
+  const latestProjectsRef = useRef(projects);
+  latestProjectsRef.current = projects;
+  const saveServerCopy = useCallback(async (opts: { refreshEtag?: boolean } = {}) => {
+    const res = await saveAccountCopy(
+      { papers: latestQueueRef.current, projects: latestProjectsRef.current },
+      workspaceEtagRef.current,
+      { refreshEtag: opts.refreshEtag, onRetry: refreshEtag => { saveServerCopy({ refreshEtag }); } },
+    );
+    if (res.state === 'saved') workspaceEtagRef.current = res.etag;
+  }, []);
 
   // Save workspace layout with putState after changes (debounced 2s)
   useEffect(() => {
@@ -372,24 +507,7 @@ const App: React.FC = () => {
     if (workspaceDebounceTimerRef.current) {
       clearTimeout(workspaceDebounceTimerRef.current);
     }
-    workspaceDebounceTimerRef.current = setTimeout(() => {
-      const payload = {
-        papers: workspacePapers,
-        projects,
-        lastModified: new Date().toISOString()
-      };
-      putState(SCHOLAR_WORKSPACE_ACTIVITY_ID, SCHOLAR_WORKSPACE_STATE_ID, payload, workspaceEtagRef.current)
-        .then(res => {
-          if (res && res.etag) {
-            workspaceEtagRef.current = res.etag;
-          }
-        })
-        .catch(err => {
-          if (err?.status !== 401 && !err?.message?.includes('401')) {
-            console.warn('[Workspace LRS State] Save warning:', err);
-          }
-        });
-    }, 2000);
+    workspaceDebounceTimerRef.current = setTimeout(() => { saveServerCopy(); }, 2000);
 
     return () => {
       if (workspaceDebounceTimerRef.current) {
@@ -506,24 +624,37 @@ const App: React.FC = () => {
         .finally(() => setIsSummaryLoading(false));
   }, [papers, summaryLength, summaryStyle]);
 
+  /** Copy only the score fields onto the current papers (other fields, e.g. citation tallies, may have changed meanwhile). */
+  const mergeScores = React.useCallback((scored: ResearchPaper[]) => {
+      const byId = new Map(scored.map(p => [p.id, p]));
+      const pick = (p: ResearchPaper): ResearchPaper => {
+          const s = byId.get(p.id);
+          return s ? {
+              ...p,
+              semanticScore: s.semanticScore,
+              keywordMatch: s.keywordMatch,
+              rawSemanticSimilarity: s.rawSemanticSimilarity,
+              scoreSource: s.scoreSource,
+              scoreExplanation: s.scoreExplanation,
+          } : p;
+      };
+      setPapers(prev => prev.map(pick));
+      setSelectedPaper(prev => (prev ? pick(prev) : prev));
+  }, []);
+
+  /** Keyword scores synchronously, then meaning match in place. Resolves with the stage that produced the final scores. */
+  const runScoring = React.useCallback((list: ResearchPaper[], searchTerm: string) => {
+      const run = scoringRunRef.current;
+      return apiService.scorePapersProgressively(list, searchTerm, {
+          hyde: !!userSettings.enableHydeQueryExpansion,
+          onUpdate: scored => { if (run === scoringRunRef.current) mergeScores(scored); },
+      });
+  }, [mergeScores, userSettings.enableHydeQueryExpansion]);
+
   const handleRetryScoring = React.useCallback(async () => {
       if (papers.length === 0) return;
-      const targetQuery = query || 'research';
-      try {
-          const queryEmbedding = cachedQueryEmbedding || (await apiService.precomputeQueryEmbedding(targetQuery));
-          if (!cachedQueryEmbedding && queryEmbedding) {
-              setCachedQueryEmbedding(queryEmbedding);
-          }
-          const scoredResults = await apiService.computeScores(papers, queryEmbedding, targetQuery);
-          setPapers(scoredResults);
-          setSelectedPaper(prev => {
-              if (!prev) return null;
-              return scoredResults.find(p => p.id === prev.id) || prev;
-          });
-      } catch (err) {
-          console.error("Retry scoring failed:", err);
-      }
-  }, [papers, query, cachedQueryEmbedding]);
+      await runScoring(papers, query || 'research');
+  }, [papers, query, runScoring]);
 
   useEffect(() => {
       const onRetryScoringEvent = () => { handleRetryScoring(); };
@@ -571,22 +702,20 @@ const App: React.FC = () => {
           (paper) => {
               stagePaperInS3ASession(paper);
               setWorkspacePapers(prev => {
-                  if (prev.some(p => p.id === paper.id)) return prev;
+                  const { queue, added } = addToQueue(prev, [paper]);
+                  if (added.length === 0) return prev;
                   setToastMessage(`Added "${paper.title.substring(0, 30)}..." to selection queue.`);
-                  return [paper, ...prev];
+                  return queue;
               });
           },
           (paperId) => {
-              setWorkspacePapers(prev => prev.filter(p => p.id !== paperId));
+              setWorkspacePapers(prev => prev.filter(p => p.id !== paperId && p.sourceId !== paperId));
           },
           (papersList) => {
               papersList.forEach(p => stagePaperInS3ASession(p));
               setWorkspacePapers(prev => {
-                  const newPapers = papersList.filter(p => !prev.some(existing => existing.id === p.id));
-                  if (newPapers.length > 0) {
-                      return [...newPapers, ...prev];
-                  }
-                  return prev;
+                  const { queue, added } = addToQueue(prev, papersList);
+                  return added.length > 0 ? queue : prev;
               });
           }
       );
@@ -652,7 +781,7 @@ const App: React.FC = () => {
   const handleSearch = async (searchQuery: string, options: AdvancedSearchOptions) => {
     setIsLoading(true);
     setError(null);
-    setCachedQueryEmbedding(null);
+    scoringRunRef.current += 1;
     setPapers([]);
     setSelectedPaper(null);
     setSummary('');
@@ -692,7 +821,7 @@ const App: React.FC = () => {
             semantic_scoring: {
                 id: 'semantic_scoring',
                 label: 'AI Relevance',
-                sublabel: 'Neural query embedding & ranking',
+                sublabel: 'Match to search term: keywords, then meaning',
                 status: 'pending',
                 detail: 'Awaiting initial paper batch...'
             },
@@ -726,8 +855,6 @@ const App: React.FC = () => {
       if (registryResult.hits.length > 0) {
         setPapers(registryResult.hits);
       }
-      const queryEmbeddingPromise = apiService.precomputeQueryEmbedding(searchQuery);
-
       const { papers: results, hasMore: moreAvailable } = await apiService.searchPapers(
           searchQuery, 
           options, 
@@ -741,6 +868,7 @@ const App: React.FC = () => {
                   setPapers(merged);
                   setHasMore(hasMoreInitial);
                   setIsLoading(false); // Stop blocking loading state! Papers are on screen!
+                  void runScoring(initialPapers, searchQuery); // keyword match now, meaning match in place shortly
 
                   // Update system execution state: Fast index complete, secondary capabilities running
                   setSystemExecution(prev => ({
@@ -759,7 +887,7 @@ const App: React.FC = () => {
                           semantic_scoring: {
                               ...prev.stages.semantic_scoring,
                               status: 'running',
-                              detail: 'Computing neural embeddings...'
+                              detail: 'Keyword match shown; adding meaning match...'
                           },
                           scite_citations: {
                               ...prev.stages.scite_citations,
@@ -776,6 +904,7 @@ const App: React.FC = () => {
               // 2. FEDERATED BATCH: As ArXiv, Crossref, PubMed, etc. arrive, seamlessly merge them
               onFederatedBatch: (mergedPapers, newCount) => {
                   setPapers(mergedPapers);
+                  void runScoring(mergedPapers, searchQuery);
                   setSystemExecution(prev => ({
                       ...prev,
                       totalPaperCount: mergedPapers.length,
@@ -818,14 +947,8 @@ const App: React.FC = () => {
       fetchSciteTallies(results);
 
       try {
-          const queryEmbedding = await queryEmbeddingPromise;
-          setCachedQueryEmbedding(queryEmbedding);
-          const scoredResults = await apiService.computeScores(results, queryEmbedding, searchQuery);
-          setPapers(scoredResults);
-          setSelectedPaper(prev => {
-              if (!prev) return null;
-              return scoredResults.find(p => p.id === prev.id) || prev;
-          });
+          const finalStage = await runScoring(results, searchQuery);
+          const scoredCount = results.length;
 
           setSystemExecution(prev => ({
               ...prev,
@@ -839,8 +962,10 @@ const App: React.FC = () => {
                   semantic_scoring: {
                       ...prev.stages.semantic_scoring,
                       status: 'completed',
-                      detail: `Ranked ${scoredResults.length} articles by neural relevance`,
-                      metric: '100% scored'
+                      detail: finalStage === 'keyword'
+                          ? `Scored ${scoredCount} articles by keyword match (meaning match unavailable)`
+                          : `Scored ${scoredCount} articles by match to your search term`,
+                      metric: finalStage === 'keyword' ? 'Keyword match' : 'Meaning + keyword match'
                   },
                   scite_citations: {
                       ...prev.stages.scite_citations,
@@ -860,11 +985,10 @@ const App: React.FC = () => {
               'Classified Candidate Papers by Semantic Relevance',
               `urn:scholarexplorer:scoring:${encodeURIComponent(searchQuery)}`,
               `Semantic Embeddings for: "${searchQuery}"`,
-              { paperCount: scoredResults.length, query: searchQuery }
+              { paperCount: scoredCount, query: searchQuery, scoringStage: finalStage }
           );
       } catch (scoreError) {
-          console.error("Scoring failed silently:", scoreError);
-          setPapers(prev => prev.map(p => ({ ...p, semanticScore: 0 })));
+          console.error("Scoring failed:", scoreError);
           setSystemExecution(prev => ({
               ...prev,
               stages: {
@@ -978,21 +1102,10 @@ const App: React.FC = () => {
           setIsLoadingMore(false);
 
           try {
-              let queryEmbedding = cachedQueryEmbedding;
-              if (!queryEmbedding) {
-                  queryEmbedding = await apiService.precomputeQueryEmbedding(query);
-                  setCachedQueryEmbedding(queryEmbedding);
-              }
-              const scoredNewPapers = await apiService.computeScores(newPapers, queryEmbedding, query);
-              
-              setPapers(prev => {
-                  const scoredMap = new Map(scoredNewPapers.map(p => [p.id, p]));
-                  return prev.map(p => {
-                      const scored = scoredMap.get(p.id);
-                      if (scored) return scored;
-                      return p;
-                  });
-              });
+              // Score the whole list, not just the new page, so keyword match stays comparable across pages
+              // (vectors for papers already scored come from the server cache).
+              const seen = new Set(papers.map(p => p.id));
+              await runScoring([...papers, ...newPapers.filter(p => !seen.has(p.id))], query);
           } catch (e) {
               console.warn("Scoring failed for new page", e);
           }
@@ -1030,13 +1143,13 @@ const App: React.FC = () => {
 
   // Rename "Workspace Paper" as "Selection Queue Paper"
   const handleToggleWorkspacePaper = (paper: ResearchPaper) => {
-      const exists = workspacePapers.some(p => p.id === paper.id);
+      const exists = queueContains(workspacePapers, paper);
       if (!exists) {
           // Add paper to the S3A session once, when the user selects it
           stagePaperInS3ASession(paper);
       }
       setWorkspacePapers(prev => {
-          const alreadyExists = prev.some(p => p.id === paper.id);
+          const alreadyExists = queueContains(prev, paper);
           if (alreadyExists) {
               storageService.removePaperFromCloud(paper.id);
               setToastMessage(`Removed "${paper.title.substring(0, 30)}..." from selection queue.`);
@@ -1056,7 +1169,7 @@ const App: React.FC = () => {
                   paper.title,
                   { doi: paper.doi, paperId: paper.id }
               );
-              return prev.filter(p => p.id !== paper.id);
+              return removeFromQueue(prev, paper);
           } else {
               storageService.syncPaperToCloud(paper);
               setToastMessage(`Added "${paper.title.substring(0, 30)}..." to selection queue.`);
@@ -1076,7 +1189,7 @@ const App: React.FC = () => {
                   paper.title,
                   { doi: paper.doi, paperId: paper.id }
               );
-              return [...prev, paper];
+              return addToQueue(prev, [paper]).queue;
           }
       });
   };
@@ -1085,10 +1198,9 @@ const App: React.FC = () => {
       let addedCount = 0;
       newPapers.forEach(p => stagePaperInS3ASession(p));
       setWorkspacePapers(prev => {
-          const combined = [...prev];
-          newPapers.forEach(p => {
-              if (!combined.some(existing => existing.id === p.id)) {
-                  combined.push(p);
+          const { queue: combined, added } = addToQueue(prev, newPapers);
+          added.forEach(p => {
+              {
                   addedCount++;
                   storageService.syncPaperToCloud(p);
 
@@ -1135,13 +1247,19 @@ const App: React.FC = () => {
       
       const sessionUuid = generateSessionUuid('layman');
       try {
-          const laySummary = await apiService.generateLaymanSummary(paper);
-          setPapers(prev => prev.map(p => p.id === paper.id ? { ...p, laymanSummary: laySummary, isLaymanLoading: false } : p));
-          setScoutCandidates(prev => prev.map(p => p.id === paper.id ? { ...p, laymanSummary: laySummary, isLaymanLoading: false } : p));
+          const result = await apiService.generateLaymanSummary(paper);
+          const laySummary = result.text;
+          const withSummary = { laymanSummary: laySummary, laymanSummaryModel: result.model, isLaymanLoading: false };
+          setPapers(prev => prev.map(p => p.id === paper.id ? { ...p, ...withSummary } : p));
+          setScoutCandidates(prev => prev.map(p => p.id === paper.id ? { ...p, ...withSummary } : p));
           
           if (selectedPaper?.id === paper.id) {
-              setSelectedPaper(prev => prev ? { ...prev, laymanSummary: laySummary, isLaymanLoading: false } : null);
+              setSelectedPaper(prev => prev ? { ...prev, ...withSummary } : null);
           }
+          // Rebuildable cache entry naming the model and the exact input; never part of the saved workspace.
+          void derivedRecord({ workId: paper.id, kind: 'plain-language-summary', model: result.model, modelRevision: result.modelRevision, input: result.input, value: laySummary })
+              .then(r => putDerived([r]))
+              .catch(e => console.warn('[Derived cache] Summary not cached:', e?.message ?? e));
 
           // Trace AI Extraction to DuckDB Vertical LRS
           recordAgentStatement(
@@ -1160,7 +1278,13 @@ const App: React.FC = () => {
       }
   };
 
-  const workspacePaperIds = useMemo(() => new Set(workspacePapers.map(p => p.id)), [workspacePapers]);
+  // Every id a queued work is known by (work id, the source's own id, and each alias), so a search result counts as
+  // "in the queue" whichever id its source used. Use workspacePapers.length for the number of queued works.
+  const workspacePaperIds = useMemo(() => new Set(workspacePapers.flatMap(p => [
+      p.id,
+      ...(p.sourceId ? [p.sourceId] : []),
+      ...(p.aliases ?? []).map(a => a.scheme === 'source' ? a.value : aliasKey(a)),
+  ])), [workspacePapers]);
 
   // --- DYNAMIC ABSTRACT KEYWORD SUGGESTION ENGINE ---
   const [isOnlySelectedKeywords, setIsOnlySelectedKeywords] = useState(false);
@@ -1324,9 +1448,10 @@ const App: React.FC = () => {
       });
       // Add immediately to the primary Selection Queue
       setWorkspacePapers(prev => {
-          if (prev.some(p => p.id === paper.id)) return prev;
-          storageService.syncPaperToCloud(paper);
-          return [...prev, paper];
+          const { queue, added } = addToQueue(prev, [paper]);
+          if (added.length === 0) return prev;
+          storageService.syncPaperToCloud(added[0]);
+          return queue;
       });
       setToastMessage(`Approved! Added "${paper.title.substring(0, 30)}..." to selection queue.`);
 
@@ -1354,10 +1479,11 @@ const App: React.FC = () => {
 
   // --- DYNAMIC DISCOVERY SNAPSHOT EXPORT CONTRACT ---
   const snapshotJsonString = useMemo(() => {
-      const contract = {
-          source: "scholar-explorer",
+      const contract = buildDiscoveryContract({
+          papers: workspacePapers,
+          researcherEvents,
           query: query || scoutTopic || "Source Discovery Exploration",
-          query_settings: {
+          querySettings: {
               domain: currentSearchOptions.domain || "all",
               depth: summaryLength,
               style: summaryStyle,
@@ -1365,32 +1491,11 @@ const App: React.FC = () => {
               ai_source_scout: scoutCandidates.length > 0
           },
           services: scoutServices,
-          selected_work_ids: workspacePapers.map(p => p.id),
-          papers: workspacePapers.map(p => ({
-              title: p.title || "Untitled Paper",
-              authors: Array.isArray(p.authors) 
-                  ? p.authors 
-                  : (typeof p.authors === 'string' && p.authors ? p.authors.split(',').map(a => a.trim()).filter(Boolean) : (p.authorList?.map(a => a.name) || [])),
-              year: String(p.year || "n.d."),
-              doi: p.doi || "",
-              openalex_id: (p.id && !p.id.startsWith('uploaded_')) ? p.id : (p.openalex_id || ""),
-              semantic_scholar_id: (p.id && !p.id.startsWith('uploaded_')) ? p.id : "",
-              crossref_id: p.doi || "",
-              arxiv_id: p.pdfURL && p.pdfURL.includes('arxiv.org') && p.pdfURL.includes('/pdf/') ? (p.pdfURL.split('/pdf/')[1]?.replace('.pdf', '') || "") : "",
-              open_access_pdf_url: p.pdfURL || "",
-              abstract: p.abstract || "",
-              source_service: p.enrichmentSource || "OpenAlex"
-          })),
-          retrieved_at: new Date().toISOString(),
-          provenance: {
-              app_url: window.location.origin,
-              snapshot_id: `sc-snap-${Math.random().toString(36).substring(2, 11)}`,
-              model: "gemini-flash",
-              researcher_approved: true
-          }
-      };
+          appUrl: window.location.origin,
+          snapshotId: `sc-snap-${crypto.randomUUID()}`,
+      });
       return JSON.stringify(contract, null, 2);
-  }, [workspacePapers, query, scoutTopic, currentSearchOptions, summaryLength, summaryStyle, scoutServices]);
+  }, [workspacePapers, researcherEvents, query, scoutTopic, currentSearchOptions, summaryLength, summaryStyle, scoutServices]);
 
   const handleCopyToClipboard = () => {
       navigator.clipboard.writeText(snapshotJsonString);
@@ -1403,7 +1508,10 @@ const App: React.FC = () => {
       setIsCompilingSnapshot(true);
       setCompilationProgress(0);
       setCompilationItemIndex(0);
-      setCompilationPaperTitle('Pinging S3A Local Lab Engine (127.0.0.1:8080)...');
+      const liveHandoff = isLiveLabHandoffAvailable();
+      setCompilationPaperTitle(liveHandoff
+          ? 'Pinging S3A Local Lab Engine (127.0.0.1:8080)...'
+          : 'Preparing a portable .s3a file for your local lab...');
 
       const s3aPayload = convertPapersToS3APayload(
           workspacePapers,
@@ -1418,15 +1526,17 @@ const App: React.FC = () => {
           scoutServices
       );
 
-      // 1. Check if S3A Local Lab Engine is running locally at http://127.0.0.1:8080 (capped at 800ms)
+      // Live ingest only when this app runs on localhost http. Hosted https never pings 127.0.0.1:8080.
       let isDaemonOnline = false;
-      try {
-          isDaemonOnline = await checkS3ALocalHealth();
-      } catch (_e) {
-          isDaemonOnline = false;
+      if (liveHandoff) {
+        try {
+            isDaemonOnline = await checkS3ALocalHealth();
+        } catch (_e) {
+            isDaemonOnline = false;
+        }
       }
 
-      // 2. If Local Lab is Online: stream research session directly into local S3A high-performance database (< 1ms)
+      // If Local Lab is Online (local dev only): stream the session into the local S3A database
       if (isDaemonOnline) {
           const targetDb = userSettings.s3aTargetDb || DEFAULT_TARGET_DB;
           setCompilationProgress(60);
@@ -1445,20 +1555,10 @@ const App: React.FC = () => {
           }
       }
 
-      // 3. If Local Lab is Offline: Fall back gracefully to generating portable snapshot file (.snapshot.s3a)
-      const stepDuration = Math.max(80, Math.min(250, 1000 / workspacePapers.length));
-
-      for (let i = 0; i < workspacePapers.length; i++) {
-          setCompilationItemIndex(i + 1);
-          setCompilationPaperTitle(workspacePapers[i].title);
-          const percent = Math.round(((i + 1) / workspacePapers.length) * 100);
-          setCompilationProgress(percent);
-          await new Promise(resolve => setTimeout(resolve, stepDuration));
-      }
-
-      setCompilationPaperTitle("Packaging schemas, DOIs, and local intake contracts...");
-      await new Promise(resolve => setTimeout(resolve, 250));
-      setCompilationProgress(100);
+      // Local Lab offline (or hosted): the engine writes the portable .s3a file. Progress shows real steps only.
+      setCompilationItemIndex(workspacePapers.length);
+      setCompilationPaperTitle('Writing the .s3a file with the S3A engine...');
+      setCompilationProgress(50);
 
       try {
           setS3aExportError(null);
@@ -1467,10 +1567,13 @@ const App: React.FC = () => {
               exportFileName || 'scholar_research_session', 
               's3a'
           );
+          setCompilationProgress(100);
           setS3aSessionWarnings(getSkippedPaperWarnings());
           
           if (userSettings.autoSaveSnapshot) {
               setToastMessage(`⚡ Auto-saved: "${savedFileName}" downloaded straight to default directory.`);
+          } else if (!liveHandoff) {
+              setToastMessage(`Downloaded "${savedFileName}" for your local lab.`);
           } else {
               setToastMessage(`Local Lab offline — portable snapshot "${savedFileName}" saved for offline intake.`);
           }
@@ -1482,6 +1585,32 @@ const App: React.FC = () => {
           setTimeout(() => {
               setIsCompilingSnapshot(false);
           }, 1000);
+      }
+  };
+
+  const [isBuildingBundle, setIsBuildingBundle] = useState(false);
+  /** Open export bundle (.zip): .s3a + events/works JSONL + aliases.csv + references.bib + notes.md + SCHEMA.md + SHA-256 manifest. */
+  const handleDownloadBundle = async () => {
+      if (workspacePapers.length === 0 || isBuildingBundle) return;
+      setIsBuildingBundle(true);
+      setS3aExportError(null);
+      try {
+          const bundle = await createExportBundle({
+              queue: workspacePapers,
+              query: query || scoutTopic || 'research-session',
+              querySettings: { domain: currentSearchOptions.domain || 'all' },
+              services: scoutServices,
+              fileName: exportFileName || undefined,
+          });
+          downloadBytes(bundle.zip, bundle.filename);
+          setS3aSessionWarnings(getSkippedPaperWarnings());
+          setToastMessage(`Downloaded "${bundle.filename}" (${Object.keys(bundle.files).length} files, SHA-256 manifest included).`);
+      } catch (err: any) {
+          const errMsg = `Export bundle not created: ${err?.message || err}`;
+          setS3aExportError(errMsg);
+          setToastMessage(errMsg);
+      } finally {
+          setIsBuildingBundle(false);
       }
   };
 
@@ -1567,7 +1696,7 @@ const App: React.FC = () => {
                               onClearInstitution={() => setUserSettings(prev => ({ ...prev, institutionName: undefined }))}
                               onOpenDeepResearch={() => setShowDeepResearch(true)}
                               academicKeywords={academicKeywords}
-                              selectedPaperCount={workspacePaperIds.size}
+                              selectedPaperCount={workspacePapers.length}
                           />
                       </div>
 
@@ -1576,7 +1705,7 @@ const App: React.FC = () => {
                           <div className="pt-2">
                               <KeywordRefinementDeck
                                   keywords={academicKeywords}
-                                  selectedPaperCount={workspacePaperIds.size}
+                                  selectedPaperCount={workspacePapers.length}
                                   totalPaperCount={activeAbstractPapers.length}
                                   currentQuery={query}
                                   onAddKeywordToQuery={handleAddKeywordToQuery}
@@ -1641,7 +1770,7 @@ const App: React.FC = () => {
                               {academicKeywords.length > 0 && (
                                   <KeywordRefinementDeck
                                       keywords={academicKeywords}
-                                      selectedPaperCount={workspacePaperIds.size}
+                                      selectedPaperCount={workspacePapers.length}
                                       totalPaperCount={papers.length}
                                       currentQuery={query}
                                       onAddKeywordToQuery={handleAddKeywordToQuery}
@@ -1815,6 +1944,7 @@ const App: React.FC = () => {
                   <ResearcherWorkspace
                       papers={workspacePapers}
                       onRemovePaper={handleToggleWorkspacePaper}
+                      onAddPaper={handleToggleWorkspacePaper}
                       onSelectPaper={(paper) => {
                           navigateToPaperDetail(paper, 'queue');
                       }}
@@ -1849,7 +1979,9 @@ const App: React.FC = () => {
                                   </span>
                               </div>
                               <p className="text-xs text-slate-500 font-normal">
-                                  Automated high-performance ingestion into your local research machine at <code className="font-mono text-slate-700">127.0.0.1:8080</code>.
+                                  {isLiveLabHandoffAvailable()
+                                      ? <>Automated high-performance ingestion into your local research machine at <code className="font-mono text-slate-700">127.0.0.1:8080</code>.</>
+                                      : HOSTED_LAB_HANDOFF_HINT}
                               </p>
                           </div>
 
@@ -1922,10 +2054,12 @@ const App: React.FC = () => {
                                       <div className="border border-slate-200/80 rounded-lg p-3.5 bg-slate-50 flex flex-col justify-center space-y-1">
                                           <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
                                               <Zap className="w-3 h-3 text-emerald-600" />
-                                              Dual-Mode Auto-Detection
+                                              {isLiveLabHandoffAvailable() ? 'Dual-Mode Auto-Detection' : HOSTED_LAB_DOWNLOAD_LABEL}
                                           </span>
                                           <p className="text-xs text-slate-600 leading-relaxed">
-                                              If local S3A engine is online at <code className="font-mono text-[11px]">127.0.0.1:8080</code>, data streams in &lt; 1ms. If offline, a portable snapshot file is downloaded for manual intake.
+                                              {isLiveLabHandoffAvailable()
+                                                  ? <>If local S3A engine is online at <code className="font-mono text-[11px]">127.0.0.1:8080</code>, data streams in &lt; 1ms. If offline, a portable snapshot file is downloaded for manual intake.</>
+                                                  : HOSTED_LAB_HANDOFF_HINT}
                                           </p>
                                       </div>
                                   </div>
@@ -1968,6 +2102,40 @@ const App: React.FC = () => {
                                           <Zap className="w-3.5 h-3.5 text-emerald-400" />
                                           <span>{isCompilingSnapshot ? `Processing (${compilationItemIndex}/${workspacePapers.length})` : 'Sync / Export to Local Lab'}</span>
                                       </button>
+                                      <button
+                                          onClick={handleDownloadBundle}
+                                          disabled={isBuildingBundle || workspacePapers.length === 0}
+                                          title="One .zip with the .s3a file, events.jsonl, works.jsonl, aliases.csv, references.bib, notes.md, SCHEMA.md and a SHA-256 manifest"
+                                          className="inline-flex items-center gap-2 px-3.5 py-2 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-lg text-xs font-medium transition-colors shadow-2xs"
+                                      >
+                                          <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+                                          <span>{isBuildingBundle ? 'Building export…' : 'Download full export (.zip)'}</span>
+                                      </button>
+                                      <label
+                                          title="Restore a full export into this browser. Only works in an empty profile; checksums are verified first."
+                                          className="inline-flex items-center gap-2 px-3.5 py-2 bg-white text-slate-700 hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium transition-colors shadow-2xs cursor-pointer"
+                                      >
+                                          <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+                                          <span>Import full export (.zip)</span>
+                                          <input
+                                              type="file"
+                                              accept=".zip,application/zip"
+                                              className="hidden"
+                                              onChange={async (e) => {
+                                                  const file = e.target.files?.[0];
+                                                  e.target.value = '';
+                                                  if (!file) return;
+                                                  try {
+                                                      const restored = await importExportBundle(new Uint8Array(await file.arrayBuffer()));
+                                                      setToastMessage(`Imported ${restored.imported.length} records (${restored.queue.length} papers). Reloading…`);
+                                                      setTimeout(() => window.location.reload(), 800);
+                                                  } catch (err: any) {
+                                                      setS3aExportError(err?.message || String(err));
+                                                      setToastMessage(err?.message || 'Import failed. Nothing was imported.');
+                                                  }
+                                              }}
+                                          />
+                                      </label>
                                       <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 border border-slate-200 rounded-lg text-xs font-medium transition-colors shadow-2xs cursor-pointer">
                                           <HardDrive className="w-3.5 h-3.5 text-slate-500" />
                                           <span>Import .s3a Snapshot</span>
@@ -2112,19 +2280,27 @@ const App: React.FC = () => {
                                               </div>
                                           </div>
                                       </div>
-                                      {isLocalLabOnline ? (
-                                          <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200/80 shrink-0">
-                                              <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Connected (:8080)
-                                          </span>
+                                      {isLiveLabHandoffAvailable() ? (
+                                          isLocalLabOnline ? (
+                                              <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200/80 shrink-0">
+                                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Connected (:8080)
+                                              </span>
+                                          ) : (
+                                              <span className="flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200/80 shrink-0">
+                                                  <HardDrive className="w-3 h-3 text-amber-600" /> Standby Mode
+                                              </span>
+                                          )
                                       ) : (
-                                          <span className="flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200/80 shrink-0">
-                                              <HardDrive className="w-3 h-3 text-amber-600" /> Standby Mode
+                                          <span className="flex items-center gap-1 text-[10px] font-bold text-slate-700 bg-slate-50 px-2.5 py-1 rounded-full border border-slate-200/80 shrink-0">
+                                              <Download className="w-3 h-3 text-slate-500" /> {HOSTED_LAB_DOWNLOAD_LABEL}
                                           </span>
                                       )}
                                   </div>
 
                                   <p className="text-xs text-slate-600 leading-relaxed">
-                                      Direct high-performance local database bridge. Streams verified literature, citation graphs, and synthesis snapshots into your S3A database (<code className="font-mono text-[11px] text-slate-800 bg-slate-100 px-1 py-0.5 rounded">scholar_live_lab.s3a</code>) running at <code className="font-mono text-[11px] text-slate-800 bg-slate-100 px-1 py-0.5 rounded">127.0.0.1:8080</code>.
+                                      {isLiveLabHandoffAvailable()
+                                          ? <>Direct high-performance local database bridge. Streams verified literature, citation graphs, and synthesis snapshots into your S3A database (<code className="font-mono text-[11px] text-slate-800 bg-slate-100 px-1 py-0.5 rounded">scholar_live_lab.s3a</code>) running at <code className="font-mono text-[11px] text-slate-800 bg-slate-100 px-1 py-0.5 rounded">127.0.0.1:8080</code>.</>
+                                          : HOSTED_LAB_HANDOFF_HINT}
                                   </p>
 
                                   <div className="p-3 bg-slate-50 border border-slate-100 rounded-xl space-y-1.5 text-xs">
@@ -2152,13 +2328,21 @@ const App: React.FC = () => {
                                           }
                                           setIsSyncingS3A(true);
                                           const payload = convertPapersToS3APayload(workspacePapers, query || 'Doctoral Research Synthesis');
+                                          const liveHandoff = isLiveLabHandoffAvailable();
                                           try {
-                                              const targetDb = userSettings.s3aTargetDb || DEFAULT_TARGET_DB;
-                                              const res = await syncToS3ALocalLab(payload, targetDb);
-                                              setToastMessage(`⚡ Successfully synced ${res.ingested_papers} papers into ${res.target_db}`);
+                                              if (!liveHandoff) {
+                                                  const saved = await downloadFallbackSnapshot(payload);
+                                                  setToastMessage(`Downloaded "${saved}" for your local lab.`);
+                                              } else {
+                                                  const targetDb = userSettings.s3aTargetDb || DEFAULT_TARGET_DB;
+                                                  const res = await syncToS3ALocalLab(payload, targetDb);
+                                                  setToastMessage(`⚡ Successfully synced ${res.ingested_papers} papers into ${res.target_db}`);
+                                              }
                                           } catch (err: any) {
                                               await downloadFallbackSnapshot(payload);
-                                              setToastMessage(`S3A local daemon offline. Exported portable .s3a file.`);
+                                              setToastMessage(liveHandoff
+                                                  ? `S3A local daemon offline. Exported portable .s3a file.`
+                                                  : `Downloaded a portable .s3a file for your local lab.`);
                                           } finally {
                                               setIsSyncingS3A(false);
                                           }
@@ -2167,8 +2351,11 @@ const App: React.FC = () => {
                                       className="flex-1 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-2xs disabled:opacity-50 active:scale-[0.98]"
                                   >
                                       <Zap className="w-3.5 h-3.5 text-indigo-400" />
-                                      <span>{isSyncingS3A ? 'Syncing to S3A...' : `Sync Evidence (${workspacePapers.length})`}</span>
+                                      <span>{isSyncingS3A
+                                          ? (isLiveLabHandoffAvailable() ? 'Syncing to S3A...' : 'Downloading...')
+                                          : (isLiveLabHandoffAvailable() ? `Sync Evidence (${workspacePapers.length})` : HOSTED_LAB_DOWNLOAD_LABEL)}</span>
                                   </button>
+                                  {isLiveLabHandoffAvailable() && (
                                   <button
                                       onClick={async () => {
                                           setIsCheckingS3A(true);
@@ -2182,12 +2369,13 @@ const App: React.FC = () => {
                                           }
                                       }}
                                       disabled={isCheckingS3A}
-                                      className="px-3.5 py-2.5 border border-slate-200 rounded-xl hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-all flex items-center gap-1.5 active:scale-95"
+                                      className="px-3.5 py-2.5 border border-slate-200 rounded-xl hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-all flex items-center justify-center gap-1.5 active:scale-95"
                                       title="Test local daemon connection"
                                   >
                                       <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${isCheckingS3A ? 'animate-spin' : ''}`} />
                                       <span className="hidden sm:inline">Ping</span>
                                   </button>
+                                  )}
                               </div>
                           </div>
 
@@ -2369,11 +2557,7 @@ const App: React.FC = () => {
                       userSettings={userSettings}
                       onAddPapersToWorkspace={(addedPapers) => {
                           addedPapers.forEach(p => stagePaperInS3ASession(p));
-                          setWorkspacePapers(prev => {
-                              const existingIds = new Set(prev.map(p => p.id));
-                              const newOnes = addedPapers.filter(p => !existingIds.has(p.id));
-                              return [...prev, ...newOnes];
-                          });
+                          setWorkspacePapers(prev => addToQueue(prev, addedPapers).queue);
                           setToastMessage(`Admitted ${addedPapers.length} ${addedPapers.length === 1 ? 'work' : 'works'} to Evidence Ledger`);
                       }}
                       onNavigateToWorkspace={() => setActiveNav('queue')}
@@ -2611,6 +2795,7 @@ const App: React.FC = () => {
         />
 
         <Toast message={toastMessage} onClose={() => setToastMessage(null)} />
+        <SaveStatusBanner />
 
         <S3AInspectorModal
             isOpen={showS3AInspector}

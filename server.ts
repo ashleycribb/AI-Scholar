@@ -1,4 +1,5 @@
 import express from "express";
+import { dataDirNotice } from "./server/dataDir";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 import axios from "axios";
@@ -6,6 +7,8 @@ import fs from "fs";
 import { WebSocketServer } from "ws";
 import http from "http";
 import { createGeminiProxyRouter } from "./server/geminiProxy";
+import { createEmbedRouter, createEmbedderFromEnv } from "./server/embed/embedRoute";
+import { createLLMService } from "./server/llm";
 import { createLocalVerifyRouter } from "./server/localVerify";
 import { WorkspaceMcpServer } from "./services/mcp-server-impl";
 import { 
@@ -52,6 +55,18 @@ async function startServer() {
   // Gemini proxy: mounted before the global JSON parser and wildcard CORS below so it
   // enforces its own body limit and same-origin policy. The API key stays server-side.
   app.use("/api/gemini", createGeminiProxyRouter());
+
+  // Search-result embeddings (POST /api/embed): uses Gemini embeddings by default (EMBED_PROVIDER=gemini)
+  // to keep the production bundle lightweight. Set EMBED_PROVIDER=local if @huggingface/transformers is installed.
+  const embedProvider = (process.env.EMBED_PROVIDER || "gemini").toLowerCase();
+  const embedder = createEmbedderFromEnv(embedProvider === "local" ? undefined : createLLMService());
+  app.use("/api/embed", createEmbedRouter({ embedder }));
+  if (process.env.EMBED_WARMUP !== "0" && "warmup" in embedder) {
+    const t0 = Date.now();
+    void (embedder as { warmup(): Promise<void> }).warmup()
+      .then(() => console.log(`[embed] ${embedder.model} ready in ${Date.now() - t0} ms`))
+      .catch((err) => console.warn(`[embed] model warmup failed (${err?.message || "unknown error"}); it will be retried on the first request`));
+  }
 
   // Email magic-link sign-in and server-side sessions. Mounted before the global JSON
   // parser and wildcard CORS so it applies its own body limits and stays same-origin only.
@@ -989,6 +1004,8 @@ async function startServer() {
 
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    const notice = dataDirNotice();
+    (notice.level === "warn" ? console.warn : console.log)(notice.message);
     console.log(`MCP WebSocket Relay listening on ws://localhost:${PORT}/mcp-relay`);
   });
 }

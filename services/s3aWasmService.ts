@@ -7,9 +7,56 @@
  * Nothing counts as saved until the server acknowledges it.
  */
 
-import init, { WasmAgentSnapshot, new_session, from_bytes } from "https://cdn.jsdelivr.net/gh/ashleycribb/s3a-wasm-dist@v0.1.56/v0.1.56/s3a_wasm_snapshot.js";
+// The S3A engine is bundled with the app (services/wasm, same files as s3a-wasm-dist v0.1.56; see BUILD_INFO.txt),
+// not loaded from a CDN at runtime. The .wasm is served from public/ and checked against a pinned SHA-256 first.
+import init, { WasmAgentSnapshot, new_session, from_bytes, verb_id_for_iri as engineVerbIdForIri } from "./wasm/s3a_wasm_snapshot.js";
+import { extractCleanOpenAlexId, scholarPackPaperKey } from '../utils/scholarPackKey';
+export { extractCleanOpenAlexId, scholarPackPaperKey };
 
 export const S3A_ENGINE_VERSION = "v0.1.56";
+/** sha256(s3a_wasm_snapshot_bg.wasm) published in s3a-wasm-dist v0.1.56 BUILD_INFO.txt. */
+export const S3A_ENGINE_WASM_SHA256 = "ce6f635c28c192a0f5ca4b5c6b331c701bb9ae0d3c86d257bf9fd6bf3a84768e";
+/** Same-origin path of the engine binary (public/s3a_wasm_snapshot_bg.wasm). */
+export const S3A_ENGINE_WASM_URL = "/s3a_wasm_snapshot_bg.wasm";
+
+export class EngineIntegrityError extends Error {
+  constructor(message: string) { super(message); this.name = "EngineIntegrityError"; }
+}
+
+/** Fetches the bundled engine binary and refuses it unless its SHA-256 matches the pinned build. */
+export async function loadVerifiedEngineBytes(
+  fetchImpl: (url: string) => Promise<Response> = url => globalThis.fetch(url),
+  url: string = S3A_ENGINE_WASM_URL,
+): Promise<Uint8Array> {
+  const res = await fetchImpl(url);
+  if (!res.ok) throw new EngineIntegrityError(`The S3A engine file could not be loaded from ${url} (HTTP ${res.status}).`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hex = Array.from(digest, b => b.toString(16).padStart(2, "0")).join("");
+  if (hex !== S3A_ENGINE_WASM_SHA256) {
+    throw new EngineIntegrityError(`The S3A engine file at ${url} does not match the pinned ${S3A_ENGINE_VERSION} build (sha256 ${hex}).`);
+  }
+  return bytes;
+}
+
+export type EngineConsentState = 'none' | 'granted' | 'withdrawn';
+
+/** The engine reports consent as a string; anything other than the three known states is treated as no consent. */
+export function toConsentState(value: string): EngineConsentState {
+  if (value === 'none' || value === 'granted' || value === 'withdrawn') return value;
+  console.warn(`[S3A WASM] Unknown consent state from the engine: ${value}; treating as none.`);
+  return 'none';
+}
+
+/** True once the engine's WebAssembly is instantiated (any engine call works). */
+function engineReady(): boolean {
+  try {
+    engineVerbIdForIri("viewed");
+    return true;
+  } catch {
+    return false;
+  }
+}
 import type { ResearchPaper } from "../types";
 
 export enum ScholarTool {
@@ -37,6 +84,7 @@ import {
 } from './s3aOutboxService';
 
 import { getStatements } from './lrsClient';
+import { reportFailed, reportSaved } from './saveStatus';
 import { authService, generateUuidV7 } from './authService';
 import { 
   getResearchLoggingConsent, 
@@ -290,15 +338,6 @@ let sessionRecordErrors: string[] = [];
 // Track papers skipped because they had no OpenAlex ID
 let sessionSkippedPaperWarnings: string[] = [];
 
-export function extractCleanOpenAlexId(rawId?: string): string {
-  if (!rawId || typeof rawId !== 'string') return '';
-  const trimmed = rawId.trim();
-  const match = trimmed.match(/(?:https?:\/\/openalex\.org\/)?(W[1-9][0-9]*)$/i);
-  if (match && match[1]) {
-    return match[1].toUpperCase();
-  }
-  return '';
-}
 
 export function getSessionRecordErrors(): string[] {
   return [...sessionRecordErrors];
@@ -486,7 +525,7 @@ export async function initS3AWasm(): Promise<void> {
 
   wasmInitPromise = (async () => {
     try {
-      await init();
+      if (!engineReady()) await init({ module_or_path: await loadVerifiedEngineBytes() });
       console.log(`[S3A WASM] Initialized WebAssembly runtime (${S3A_ENGINE_VERSION}) successfully.`);
     } catch (err) {
       console.error('[S3A WASM] Failed to initialize WASM engine:', err);
@@ -537,13 +576,21 @@ async function persistSnapshotToIdb(bytes: Uint8Array, uuidHex: string): Promise
     store.put(bytes, IDB_KEY);
     store.put(uuidHex, IDB_UUID_KEY);
     store.put({ humanSteps, aiSteps, papersCount, isOfflineCopy, dataSource, totalStatementsCount, unmappedVerbsCount, recent5Statements, verbResolutionLog }, 'metadata');
-    return new Promise((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    await txDone(tx);
+    reportSaved('session-cache');
   } catch (e) {
     console.warn('[S3A WASM] Failed to persist offline cache to IndexedDB:', e);
+    reportFailed('session-cache', 'The S3A session could not be written to this browser\'s storage.', () => { void persistSnapshotToIdb(bytes, uuidHex); });
   }
+}
+
+/** Resolves when an IndexedDB transaction commits; rejects on error or abort (e.g. quota exceeded). */
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+  });
 }
 
 export async function saveSnapshotToIdbBySessionId(
@@ -572,12 +619,11 @@ export async function saveSnapshotToIdbBySessionId(
     };
     store.put(mergedMeta, `meta_${sessionId}`);
     store.put(mergedMeta, 'metadata');
-    return new Promise((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    await txDone(tx);
+    reportSaved('session-cache');
   } catch (e) {
     console.warn('[S3A WASM] Failed to save snapshot under session ID to IndexedDB:', e);
+    reportFailed('session-cache', 'The S3A session could not be written to this browser\'s storage.', () => { void saveSnapshotToIdbBySessionId(sessionId, bytes, meta); });
   }
 }
 
@@ -1595,30 +1641,30 @@ function updateRecentStatements(stmt: S3AStatement) {
 // emitStatement(verb, object, extras)
 // -------------------------------------------------------------
 
+/** A verb the S3A engine does not know. Thrown, never silently mapped to another verb. */
+export class UnknownVerbError extends Error {
+  readonly verb: string;
+  constructor(verb: string) {
+    super(`Unknown xAPI verb "${verb}": not in the S3A engine verb table; nothing was recorded`);
+    this.name = 'UnknownVerbError';
+    this.verb = verb;
+  }
+}
+
 export async function emitStatement(
   verb: string,
   object: S3AStatementObject,
   extras?: S3AStatementExtras
 ): Promise<string> {
-  // 1. Consent is optional and never gates features.
-  // Without consent, or if recording is inactive, no research-log statements are written for either the human or the AI.
-  const consented = await getResearchLoggingConsent();
-  const active = await isRecordingActive();
-  if (!consented || !active) {
-    return '';
-  }
-
+  // 1. Every verb must resolve through the engine's own verb table (verb_id_for_iri). An unknown verb is a bug in
+  //    the caller: it throws instead of being recorded as something it is not (it used to become 'experienced').
+  //    Checked before the consent gate so a wrong verb fails in every session, not only in consented ones.
   await initS3AWasm();
-  const session = getDualSessionState();
-
-  // 2. AI steps use ai-answered only
   const actorType: 'human' | 'agent' = extras?.actor === 'agent' ? 'agent' : 'human';
   let verbToResolve = verb;
   if (actorType === 'agent' || verb === 'answered') {
     verbToResolve = 'ai-answered';
   }
-
-  // 3. Remove fallback mapping: every verb must resolve through verb_id_for_iri
   let rawVerbId: number | undefined;
   try {
     rawVerbId = verb_id_for_iri(verbToResolve);
@@ -1628,19 +1674,26 @@ export async function emitStatement(
   } catch {
     rawVerbId = undefined;
   }
-
-
-  let resolvedVerbId: number;
-  let wasMapped: boolean;
-
-  if (rawVerbId !== undefined && rawVerbId >= 1 && rawVerbId <= 23) {
-    resolvedVerbId = rawVerbId;
-    wasMapped = true;
-  } else {
-    wasMapped = false;
+  if (rawVerbId === undefined || rawVerbId < 1 || rawVerbId > 23) {
     unmappedVerbsCount++;
-    resolvedVerbId = 1;
+    logVerbResolution({ verb, initialIri: '', verbId: -1, wasmVerbName: '', wasmIri: '', wasMapped: false, originalVerb: verb, timestamp: new Date().toISOString() });
+    const err = new UnknownVerbError(verb);
+    console.error('[S3A WASM]', err.message);
+    throw err;
   }
+  const resolvedVerbId: number = rawVerbId;
+  const wasMapped = true;
+
+  // 2. Study tracking only. Consent never gates the researcher's own records: selections, keep/drop decisions and
+  //    notes are kept in the local workspace log (services/localWorkspaceLog.ts) whether or not consent is given.
+  //    Without consent, or if recording is inactive, no research-log statements are written for the human or the AI.
+  const consented = await getResearchLoggingConsent();
+  const active = await isRecordingActive();
+  if (!consented || !active) {
+    return '';
+  }
+
+  const session = getDualSessionState();
 
   let wasmIri = '';
   try {
@@ -1951,17 +2004,21 @@ if (typeof window !== 'undefined') {
     triggerBackgroundFlush('interval-30s');
   }, 30000);
 
-  // On pagehide
-  window.addEventListener('pagehide', () => {
-    triggerBackgroundFlush('pagehide');
-  });
+  // On pagehide (guard: bun/test stubs may have window without addEventListener)
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => {
+      triggerBackgroundFlush('pagehide');
+    });
+  }
 
   // On visibilitychange (when user switches tabs or hides page)
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      triggerBackgroundFlush('visibilitychange');
-    }
-  });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        triggerBackgroundFlush('visibilitychange');
+      }
+    });
+  }
 }
 
 /// -------------------------------------------------------------
@@ -1972,6 +2029,8 @@ if (typeof window !== 'undefined') {
 
 export interface S3AExportOptions {
   projectOrSessionName?: string;
+  /** Default true. False returns the bytes without starting a browser download (the export bundle zips them). */
+  download?: boolean;
 }
 
 /**
@@ -2040,7 +2099,7 @@ export async function exportS3ASession(options: S3AExportOptions = {}): Promise<
   const filename = `scholar-${sanitizedName}-${dateStr}.s3a`;
 
   // Save as Blob with type "application/octet-stream" when running in browser
-  if (typeof document !== 'undefined') {
+  if (options.download !== false && typeof document !== 'undefined') {
     const blob = new Blob([bytes], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -2149,7 +2208,7 @@ export async function setConsent(granted: boolean, purpose = 1, studyId: string)
   const snapshot = await getActiveSnapshot();
   const active = snapshot.set_consent(granted, purpose, studyId);
   await setResearchLoggingConsent(active);
-  await saveStoredConsentState(snapshot.consent_state());
+  await saveStoredConsentState(toConsentState(snapshot.consent_state()));
   if (granted && studyId) {
     await saveParticipantStudyId(studyId);
   }
@@ -2178,7 +2237,7 @@ export async function isRecordingActive(): Promise<boolean> {
 export async function getConsentState(): Promise<'none' | 'granted' | 'withdrawn'> {
   try {
     const snapshot = await getActiveSnapshot();
-    return snapshot.consent_state();
+    return toConsentState(snapshot.consent_state());
   } catch {
     return 'none';
   }
@@ -2585,17 +2644,32 @@ export interface ScholarPackWriteResult {
  * - Dual UUID: links human researcher (actor_uuid) and AI assistant (agent_uuid).
  * - Consent-gated tracing: Pass 1 human selection statement is emitted ONLY if research logging consent is granted.
  */
+
+export interface WritePaperToScholarPackOptions {
+  actorUuid?: string;
+  agentUuid?: string;
+  /**
+   * When false, the paper is written to the pack without a Pass 1 / xAPI
+   * inclusion statement. Used when restaging a restored queue: restore is
+   * not a new inclusion decision. Default true (real selection).
+   */
+  recordInclusionStatement?: boolean;
+  /**
+   * True only when the caller is writing a paper the researcher put in their selection queue. Sets the
+   * RESEARCHER_APPROVED flag; never assumed (default false).
+   */
+  researcherSelected?: boolean;
+}
+
 export async function writePaperToScholarPack(
   paper: ResearchPaper,
-  options?: { actorUuid?: string; agentUuid?: string }
+  options?: WritePaperToScholarPackOptions
 ): Promise<ScholarPackWriteResult> {
   const session = getDualSessionState();
   const actorUuid = options?.actorUuid || session.actor_uuid;
   const agentUuid = options?.agentUuid || session.agent_uuid;
 
-  const cleanOpenAlex = extractCleanOpenAlexId(paper.openalex_id || paper.id);
-  const cleanDoi = paper.doi ? paper.doi.replace(/^https?:\/\/doi\.org\//i, '').trim() : '';
-  const paperIdentifier = cleanOpenAlex || cleanDoi || paper.id || paper.title;
+  const { cleanOpenAlex, cleanDoi, key: paperIdentifier } = scholarPackPaperKey(paper);
 
   if (!paperIdentifier) {
     const warning = 'Skipped paper: missing identifier.';
@@ -2604,7 +2678,11 @@ export async function writePaperToScholarPack(
   }
 
   const hasPdf = Boolean(paper.pdfURL || paper.openAccessPdfUrl);
-  let flags = ACADEMIC_PAPER_FLAGS.SOURCE_OPENALEX | ACADEMIC_PAPER_FLAGS.RESEARCHER_APPROVED;
+  // Flags describe only what is known: an OpenAlex id that is really present, a Crossref record, a researcher selection.
+  let flags = 0;
+  if (cleanOpenAlex) flags |= ACADEMIC_PAPER_FLAGS.SOURCE_OPENALEX;
+  if (/crossref/i.test(paper.enrichmentSource || '') || /^crossref:/i.test(paper.sourceId || '')) flags |= ACADEMIC_PAPER_FLAGS.SOURCE_CROSSREF;
+  if (options?.researcherSelected === true) flags |= ACADEMIC_PAPER_FLAGS.RESEARCHER_APPROVED;
   if (hasPdf) {
     flags |= ACADEMIC_PAPER_FLAGS.HAS_OA_URL_REF;
   }
@@ -2723,12 +2801,14 @@ export async function writePaperToScholarPack(
     }
   });
 
-  // 6. Consent-gated tracing (Pass 1 selection only when consent is granted)
+  // 6. Consent-gated tracing (Pass 1 selection only when consent is granted).
+  // Restaging a restored queue must not record a new inclusion statement.
   let tracingEmitted = false;
+  const recordInclusionStatement = options?.recordInclusionStatement !== false;
   const consented = await getResearchLoggingConsent();
   const consentState = await getStoredConsentState();
 
-  if (consented && consentState === 'granted') {
+  if (recordInclusionStatement && consented && consentState === 'granted') {
     try {
       const user = authService.getUser();
       const resolvedActorName = user?.displayName || user?.name || 'Scholar Researcher';
@@ -2753,6 +2833,23 @@ export async function writePaperToScholarPack(
     edgesCount,
     tracingEmitted,
   };
+}
+
+/**
+ * Writes every paper in the current selection queue into the in-memory WASM
+ * session. Defaults to not recording inclusion statements so a restored queue
+ * can be restaged without treating restore as a new selection.
+ */
+export async function stageQueuePapersInSession(
+  papers: ResearchPaper[],
+  options?: WritePaperToScholarPackOptions
+): Promise<ScholarPackWriteResult[]> {
+  const recordInclusionStatement = options?.recordInclusionStatement ?? false;
+  const results: ScholarPackWriteResult[] = [];
+  for (const paper of papers) {
+    results.push(await writePaperToScholarPack(paper, { ...options, recordInclusionStatement }));
+  }
+  return results;
 }
 
 // -------------------------------------------------------------

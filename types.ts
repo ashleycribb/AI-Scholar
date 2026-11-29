@@ -52,6 +52,9 @@ export interface UserSettings {
   isSerpApiEnabled?: boolean;
   // Snapshot Save Settings
   autoSaveSnapshot?: boolean;
+  // Search scoring: expand the query with a Gemini-written hypothetical abstract (HyDE) after the first
+  // scores are on screen. Off by default; never blocks scoring.
+  enableHydeQueryExpansion?: boolean;
   // Institutional & ORCID Researcher Identity
   orcidId?: string;
   departmentName?: string;
@@ -118,18 +121,40 @@ export interface SciteTally {
     total: number;
 }
 
+export interface PaperReference {
+  id?: string;
+  doi?: string;
+  title: string;
+  authors?: string;
+  year?: number;
+  openalex_id?: string;
+  sourceURL?: string;
+  citations?: number;
+}
+
 export interface ResearchPaper {
+  /** Permanent work id from utils/workIds.ts (doi:…, openalex:W…, arxiv:…, pmid:…, a stable source id, or fp:…). */
   id: string;
+  /** The id the source that returned this record used for it, when different from `id`. */
+  sourceId?: string;
+  /** Every normalized identifier known for this work (alias table). */
+  aliases?: { scheme: 'doi' | 'openalex' | 'arxiv' | 'pmid' | 'pmcid' | 'source' | 'fingerprint'; value: string }[];
+  arxivId?: string;
+  pmid?: string;
+  pmcid?: string;
   title: string;
   authors: string;
-  year: number;
+  year?: number;
   abstract: string;
   sourceURL?: string;
   pdfURL?: string;
   openalex_id?: string;
   citations?: number;
-  semanticScore?: number; // 0-100 score based on vector similarity
-  rawSemanticSimilarity?: number; // 0-100 normalized embedding/lexical similarity before rerank
+  semanticScore?: number; // 0-100 match to the search term (keyword match first, upgraded to meaning + keyword match). Never a quality rating.
+  scoreSource?: 'keyword' | 'semantic'; // which stage produced semanticScore
+  scoreModel?: string; // embedding model the server reported for a meaning match (absent for keyword-only scores)
+  keywordMatch?: number; // 0-100 BM25+ keyword match to the search term
+  rawSemanticSimilarity?: number; // 0-100 calibrated embedding (meaning) match to the search term
   rawKeywordScore?: number; // 0-9 keyword/phrase/proximity/title points
   rawRecencyScore?: number; // 0-1 recency points
   semanticHighlights?: SemanticSpan[]; // Top matching passages
@@ -168,12 +193,17 @@ export interface ResearchPaper {
   sciteTally?: SciteTally;
   sciteTallyState?: 'idle' | 'loading' | 'loaded' | 'error';
   laymanSummary?: string;
+  laymanSummaryModel?: string; // model that actually wrote laymanSummary (from the server response)
   isLaymanLoading?: boolean;
+
+  // Reference lists & citations
+  references?: (PaperReference | ResearchPaper | string | { id?: string; title?: string; doi?: string; openalex_id?: string; year?: number })[];
+  referenceList?: (PaperReference | ResearchPaper | string)[];
+  referenced_works?: string[];
   // Extracted content & structure for Scholar pack representation (Tile 12 / Tile 13)
   sections?: Array<{ id?: string; title?: string; heading?: string; content?: string; text?: string }>;
   figures?: Array<{ id?: string; caption?: string; label?: string; url?: string }>;
   tables?: Array<{ id?: string; caption?: string; label?: string; content?: string }>;
-  references?: Array<ResearchPaper | string | { id?: string; title?: string; doi?: string; openalex_id?: string; year?: number }>;
 }
 
 export type PublicationYearData = { year: number; count: number }[];
@@ -188,7 +218,7 @@ export interface Cluster {
 
 export interface GraphNode {
   id: string;
-  year: number;
+  year?: number;
 }
 
 export interface GraphEdge {
@@ -235,7 +265,7 @@ export interface ModelDefinition {
 export interface ConnectedPaper {
   title: string;
   authors: string;
-  year: number;
+  year?: number;
   connection: string;
   summary: string;
   sourceURL?: string;
@@ -358,14 +388,15 @@ export type Verdict = 'Verified' | 'Inconclusive' | 'Questionable' | 'Refuted' |
 export interface VerificationResult {
     doi?: string;
     title: string;
-    vacs: number;
+    /** Null when no scored components were available (nothing to compute from). */
+    vacs: number | null;
     verdict: Verdict;
     breakdown: {
-        credibility: number;
-        evidence: number;
-        reproducibility: number;
-        citations: number;
-        temporal: number;
+        credibility: number | null;
+        evidence: number | null;
+        reproducibility: number | null;
+        citations: number | null;
+        temporal: number | null;
     };
     evidence: EvidenceSpan[];
     rationale: string[];
@@ -377,11 +408,17 @@ export interface EvidenceSpan {
   score?: number;
 }
 
+export type CitationIntentSource = 'scite' | 'unavailable';
+
 export interface CitationStats {
-  total: number;
-  supportCount: number;
-  contradictCount: number;
-  supportRatio: number;
+  /** Total citation count when a source reported one; null if unknown. */
+  total: number | null;
+  /** Supporting / contrasting counts only when a real citation-intent source supplied them. */
+  supportCount: number | null;
+  contradictCount: number | null;
+  supportRatio: number | null;
+  /** Names the check that produced the intent counts, or 'unavailable' when none ran. */
+  source: CitationIntentSource;
 }
 
 export interface Metadata {
@@ -389,7 +426,7 @@ export interface Metadata {
   title: string;
   authors: string[];
   journal?: string;
-  year: number;
+  year?: number;
   citations?: number;
   isRetracted?: boolean;
   isOpenAccess?: boolean;
@@ -407,7 +444,7 @@ export interface GoldStandardPaper {
   title: string;
   abstract: string;
   authors: string;
-  year: number;
+  year?: number;
   source?: string;
   crossref_verified: boolean;
   peer_reviewed: boolean;
@@ -643,7 +680,7 @@ export interface DataCiteWork {
   title: string;
   description?: string;
   creators: { name: string; orcid?: string }[];
-  publicationYear: number;
+  publicationYear?: number;
   resourceTypeGeneral?: string; // Dataset, Software, Preprint, Instrument, Audiovisual, Text
   resourceType?: string;
   citationsCount?: number;
@@ -709,7 +746,7 @@ export interface DblpPublication {
   key: string;
   title: string;
   authors: string[];
-  year: number;
+  year?: number;
   venue?: string;
   type?: string; // Conference, Article, Book, Informational
   doi?: string;

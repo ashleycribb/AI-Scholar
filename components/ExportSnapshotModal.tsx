@@ -29,9 +29,17 @@ import {
     S3ASnapshotPayload, 
     S3AIngestResponse,
     S3A_LOCAL_BASE,
-    DEFAULT_TARGET_DB
+    DEFAULT_TARGET_DB,
+    isLiveLabHandoffAvailable,
+    HOSTED_LAB_DOWNLOAD_LABEL,
+    HOSTED_LAB_HANDOFF_HINT,
 } from '../services/s3aBridgeService';
 import { importS3ASnapshotFile } from '../services/s3aWasmService';
+import {
+    isLabSyncDebugEnabled,
+    labSyncSuccessTitle,
+    resolveLabSyncAction,
+} from './exportSnapshotLabSync';
 
 interface ExportSnapshotModalProps {
     isOpen: boolean;
@@ -86,16 +94,26 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
     const [syncResult, setSyncResult] = useState<S3AIngestResponse | null>(null);
     const [syncError, setSyncError] = useState<string | null>(null);
     const [selectedFormat, setSelectedFormat] = useState<'s3a' | 'json'>('s3a');
-    const [simulatedOnlineMode, setSimulatedOnlineMode] = useState(false);
+    const [debugSimulatedToggle, setDebugSimulatedToggle] = useState(false);
+    const [simulatedPreview, setSimulatedPreview] = useState(false);
+    const debugEnabled = isLabSyncDebugEnabled();
+    const simulatedOnlineMode = debugEnabled && debugSimulatedToggle;
+    const liveHandoff = isLiveLabHandoffAvailable();
 
     const computedBaseName = buildScholarExportBaseName(exportFileName || searchQuery || projectName || 'research-session');
 
     // Re-check daemon health when modal opens
     useEffect(() => {
         if (isOpen) {
-            checkDaemonStatus();
+            if (isLiveLabHandoffAvailable()) {
+                checkDaemonStatus();
+            } else {
+                setIsDaemonOnline(false);
+                setIsCheckingDaemon(false);
+            }
             setSyncResult(null);
             setSyncError(null);
+            setSimulatedPreview(false);
         }
     }, [isOpen]);
 
@@ -119,13 +137,18 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
         setTimeout(() => setCopied(false), 2000);
     };
 
-    // Effective online state: actual daemon online or testing simulation mode
-    const effectiveOnline = isDaemonOnline || simulatedOnlineMode;
+    // Effective online chrome: a real daemon, or a ?debug=1 preview labelled Simulated.
+    const effectiveOnline = Boolean(isDaemonOnline) || simulatedOnlineMode;
+    const successTitle = labSyncSuccessTitle({
+        realIngestSucceeded: syncResult !== null,
+        simulated: simulatedPreview,
+    });
 
     /**
      * Primary Save / Snapshot action:
-     * 1. If Local Lab is Online: Automatically stream payload into local S3A DB in < 1ms
-     * 2. If Local Lab is Offline: Fall back gracefully to generating portable snapshot file
+     * 1. If Local Lab is Online: stream payload into the local S3A DB (real ingest only)
+     * 2. If ?debug=1 simulator is on and the daemon is offline: show a Simulated preview (never a real success)
+     * 3. Otherwise: download a portable snapshot file
      */
     const handlePrimarySaveAction = async () => {
         if (workspacePapers.length === 0) return;
@@ -137,39 +160,34 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
             services
         );
 
-        // Check live daemon status first
         setIsSyncingToLab(true);
         setSyncError(null);
+        setSimulatedPreview(false);
+        setSyncResult(null);
 
-        if (effectiveOnline) {
+        const action = resolveLabSyncAction({
+            daemonOnline: Boolean(isDaemonOnline),
+            debugEnabled,
+            simulatedToggle: debugSimulatedToggle,
+        });
+
+        if (action === 'ingest-real') {
             try {
-                let response: S3AIngestResponse;
-                if (isDaemonOnline) {
-                    response = await syncToS3ALocalLab(payload, DEFAULT_TARGET_DB);
-                } else {
-                    // Simulated local daemon ingest for sandbox/preview demonstration
-                    await new Promise(res => setTimeout(res, 80));
-                    response = {
-                        status: 'success',
-                        message: 'Session streamed successfully into local S3A high-performance database.',
-                        target_db: DEFAULT_TARGET_DB,
-                        ingested_papers: workspacePapers.length,
-                        query: searchQuery || projectName || 'Scholarly Research Session'
-                    };
-                }
-
+                const response = await syncToS3ALocalLab(payload, DEFAULT_TARGET_DB);
                 setSyncResult(response);
                 if (onSyncSuccess) onSyncSuccess(response);
             } catch (err: any) {
                 console.warn("Direct S3A ingest encountered error, falling back to download:", err);
                 setSyncError(err?.message || "Failed to connect to local S3A daemon");
-                // Fallback to download
                 await downloadFallbackSnapshot(payload, computedBaseName, selectedFormat);
             } finally {
                 setIsSyncingToLab(false);
             }
+        } else if (action === 'simulated-preview') {
+            // Debug-only preview: never call onSyncSuccess and never use the real success title.
+            setSimulatedPreview(true);
+            setIsSyncingToLab(false);
         } else {
-            // Offline fallback: download portable S3A snapshot (.s3a or .json)
             setIsSyncingToLab(false);
             try {
                 await downloadFallbackSnapshot(payload, computedBaseName, selectedFormat);
@@ -225,7 +243,9 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
                                 </span>
                             </div>
                             <p className="text-xs text-slate-500 font-normal">
-                                Direct zero-latency stream to local database or download portable snapshot
+                                {liveHandoff
+                                    ? 'Direct zero-latency stream to local database or download portable snapshot'
+                                    : HOSTED_LAB_HANDOFF_HINT}
                             </p>
                         </div>
                     </div>
@@ -279,47 +299,55 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
                     </div>
                 </div>
 
-                {/* S3A Local Lab Live Connection Status Bar */}
+                {/* Handoff status: download-first on https; live ping only on localhost http */}
                 <div className={`px-6 py-3 border-b text-xs transition-colors ${
-                    effectiveOnline 
+                    liveHandoff && effectiveOnline 
                         ? 'bg-emerald-50/70 border-emerald-100 text-emerald-900' 
                         : 'bg-slate-50 border-slate-100 text-slate-700'
                 }`}>
                     <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
                         <div className="flex items-center gap-2">
-                            {/* Status Indicator Dot */}
-                            {isCheckingDaemon ? (
-                                <RefreshCw className="w-3.5 h-3.5 text-slate-400 animate-spin" />
-                            ) : effectiveOnline ? (
-                                <span className="relative flex h-2.5 w-2.5">
-                                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
-                                </span>
+                            {liveHandoff ? (
+                                isCheckingDaemon ? (
+                                    <RefreshCw className="w-3.5 h-3.5 text-slate-400 animate-spin" />
+                                ) : effectiveOnline ? (
+                                    <span className="relative flex h-2.5 w-2.5">
+                                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+                                    </span>
+                                ) : (
+                                    <span className="inline-block h-2.5 w-2.5 rounded-full bg-slate-300" />
+                                )
                             ) : (
-                                <span className="inline-block h-2.5 w-2.5 rounded-full bg-slate-300" />
+                                <Download className="w-3.5 h-3.5 text-slate-500" />
                             )}
 
                             <div className="flex items-center gap-1.5 font-medium">
-                                <span className={`font-semibold ${effectiveOnline ? 'text-emerald-950' : 'text-slate-900'}`}>
-                                    {isCheckingDaemon 
-                                        ? 'Pinging Local Lab daemon...' 
-                                        : effectiveOnline 
-                                            ? 'S3A Local Lab Online' 
-                                            : 'S3A Local Lab Offline'}
+                                <span className={`font-semibold ${liveHandoff && effectiveOnline ? 'text-emerald-950' : 'text-slate-900'}`}>
+                                    {!liveHandoff
+                                        ? HOSTED_LAB_DOWNLOAD_LABEL
+                                        : isCheckingDaemon 
+                                            ? 'Pinging Local Lab daemon...' 
+                                            : isDaemonOnline
+                                                ? 'S3A Local Lab Online' 
+                                                : simulatedOnlineMode
+                                                    ? 'Simulated'
+                                                    : 'S3A Local Lab Offline'}
                                 </span>
-                                <span className="font-mono text-[11px] opacity-70">
-                                    (127.0.0.1:8080)
-                                </span>
-                                {simulatedOnlineMode && !isDaemonOnline && (
-                                    <span className="px-1.5 py-0.2 text-[9px] font-semibold bg-emerald-200/80 text-emerald-900 rounded">
-                                        Simulated Online
+                                {liveHandoff && (
+                                    <span className="font-mono text-[11px] opacity-70">
+                                        (127.0.0.1:8080)
                                     </span>
                                 )}
                             </div>
                         </div>
 
                         <div className="flex items-center gap-3 self-end sm:self-auto text-[11px]">
-                            {effectiveOnline ? (
+                            {!liveHandoff ? (
+                                <span className="text-slate-500">
+                                    {HOSTED_LAB_HANDOFF_HINT}
+                                </span>
+                            ) : effectiveOnline ? (
                                 <span className="font-medium text-emerald-800 flex items-center gap-1">
                                     <Zap className="w-3 h-3 text-emerald-600" />
                                     Target DB: <code className="font-mono font-semibold bg-white/70 px-1 py-0.2 rounded border border-emerald-200">{DEFAULT_TARGET_DB}</code>
@@ -330,37 +358,51 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
                                 </span>
                             )}
 
-                            <button
-                                type="button"
-                                onClick={checkDaemonStatus}
-                                disabled={isCheckingDaemon}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:border-slate-300 transition-colors shadow-2xs"
-                                title="Re-check local daemon at http://127.0.0.1:8080"
-                            >
-                                <RefreshCw className={`w-2.5 h-2.5 ${isCheckingDaemon ? 'animate-spin' : ''}`} />
-                                <span>Re-check</span>
-                            </button>
+                            {liveHandoff && (
+                                <button
+                                    type="button"
+                                    onClick={checkDaemonStatus}
+                                    disabled={isCheckingDaemon}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:border-slate-300 transition-colors shadow-2xs"
+                                    title="Re-check local daemon at http://127.0.0.1:8080"
+                                >
+                                    <RefreshCw className={`w-2.5 h-2.5 ${isCheckingDaemon ? 'animate-spin' : ''}`} />
+                                    <span>Re-check</span>
+                                </button>
+                            )}
                         </div>
                     </div>
                 </div>
 
                 {/* Body Content */}
                 <div className="p-6 space-y-5 max-h-[60vh] overflow-y-auto">
-                    {/* Success Confirmation Banner */}
-                    {syncResult && (
+                    {/* Success Confirmation Banner: real title only after a real ingest response */}
+                    {successTitle && (
                         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-1.5 animate-in fade-in slide-in-from-top-2 duration-200">
                             <div className="flex items-center justify-between">
                                 <div className="flex items-center gap-2 text-emerald-900 font-semibold text-xs">
                                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                                    <span>Synced to Local Research Lab</span>
+                                    <span>{successTitle}</span>
                                 </div>
-                                <span className="text-[10px] font-mono text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded">
-                                    Latency &lt; 1ms
-                                </span>
+                                {syncResult ? (
+                                    <span className="text-[10px] font-mono text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded">
+                                        Latency &lt; 1ms
+                                    </span>
+                                ) : (
+                                    <span className="text-[10px] font-mono text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded">
+                                        Simulated
+                                    </span>
+                                )}
                             </div>
-                            <p className="text-xs text-emerald-800 pl-6 leading-relaxed">
-                                Streamed <strong>{syncResult.ingested_papers} papers</strong> directly into local database <code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded border border-emerald-200">{syncResult.target_db}</code>. You can continue confidential full-text analysis and literature synthesis locally.
-                            </p>
+                            {syncResult ? (
+                                <p className="text-xs text-emerald-800 pl-6 leading-relaxed">
+                                    Streamed <strong>{syncResult.ingested_papers} papers</strong> directly into local database <code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded border border-emerald-200">{syncResult.target_db}</code>. You can continue confidential full-text analysis and literature synthesis locally.
+                                </p>
+                            ) : (
+                                <p className="text-xs text-emerald-800 pl-6 leading-relaxed">
+                                    Simulated preview only. Nothing was written to the local lab.
+                                </p>
+                            )}
                         </div>
                     )}
 
@@ -427,7 +469,7 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
                                                 <Zap className="w-3.5 h-3.5 text-emerald-600" />
                                                 Mode 1: Live S3A Stream
                                             </span>
-                                            {effectiveOnline && (
+                                            {isDaemonOnline && (
                                                 <span className="text-[9px] font-bold uppercase bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded">
                                                     Active
                                                 </span>
@@ -460,21 +502,26 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
                                     </div>
                                 </div>
 
-                                {/* Sandbox Simulation Toggle for demonstration & evaluation */}
-                                <div className="pt-2 border-t border-slate-200/60 flex items-center justify-between text-[11px] text-slate-500">
-                                    <span>Daemon test simulator (for environments without localhost daemon):</span>
-                                    <button
-                                        type="button"
-                                        onClick={() => setSimulatedOnlineMode(!simulatedOnlineMode)}
-                                        className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-                                            simulatedOnlineMode
-                                                ? 'bg-emerald-600 text-white'
-                                                : 'bg-slate-200 hover:bg-slate-300 text-slate-700'
-                                        }`}
-                                    >
-                                        {simulatedOnlineMode ? 'Simulating Online' : 'Simulate Online'}
-                                    </button>
-                                </div>
+                                {/* Dev-only simulator: visible with ?debug=1, always labelled Simulated */}
+                                {debugEnabled && (
+                                    <div className="pt-2 border-t border-slate-200/60 flex items-center justify-between text-[11px] text-slate-500">
+                                        <span>Debug lab simulator (?debug=1 only):</span>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setDebugSimulatedToggle(!debugSimulatedToggle);
+                                                setSimulatedPreview(false);
+                                            }}
+                                            className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                                                simulatedOnlineMode
+                                                    ? 'bg-emerald-600 text-white'
+                                                    : 'bg-slate-200 hover:bg-slate-300 text-slate-700'
+                                            }`}
+                                        >
+                                            Simulated
+                                        </button>
+                                    </div>
+                                )}
                             </div>
 
                             {/* File Name & Format Configuration */}
@@ -714,22 +761,29 @@ export const ExportSnapshotModal: React.FC<ExportSnapshotModalProps> = ({
                                         <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                                         <span>Bundling...</span>
                                     </>
-                                ) : effectiveOnline ? (
+                                ) : isDaemonOnline ? (
                                     <>
                                         <Zap className="w-3.5 h-3.5 text-emerald-200" />
                                         <span>Sync to Local Research Lab</span>
                                     </>
+                                ) : simulatedOnlineMode ? (
+                                    <>
+                                        <Zap className="w-3.5 h-3.5 text-emerald-200" />
+                                        <span>Simulated</span>
+                                    </>
                                 ) : (
                                     <>
                                         <Download className="w-3.5 h-3.5" />
-                                        <span>Download Snapshot (.{selectedFormat})</span>
+                                        <span>{liveHandoff ? `Download Snapshot (.${selectedFormat})` : HOSTED_LAB_DOWNLOAD_LABEL}</span>
                                     </>
                                 )}
                             </button>
                         </div>
                     </div>
                     <p className="text-[11px] text-slate-500 text-right">
-                        Query settings are not saved in the file yet
+                        {liveHandoff
+                            ? 'Query settings are not saved in the file yet'
+                            : HOSTED_LAB_HANDOFF_HINT}
                     </p>
                 </div>
             </div>

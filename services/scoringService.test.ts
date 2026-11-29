@@ -19,7 +19,16 @@ const createCitationStats = (overrides: Partial<CitationStats> = {}): CitationSt
   supportCount: 80,
   contradictCount: 10,
   supportRatio: 0.8,
+  source: 'scite',
   ...overrides,
+});
+
+const unavailableCitationStats = (total: number | null = null): CitationStats => ({
+  total,
+  supportCount: null,
+  contradictCount: null,
+  supportRatio: null,
+  source: 'unavailable',
 });
 
 const createEvidenceSpans = (count: number, score: number = 0.9): EvidenceSpan[] => {
@@ -106,25 +115,23 @@ describe("computeVACS", () => {
     expect(result.breakdown.evidence).toBe(0);
   });
 
-  test("handles missing metadata fields gracefully (defaults)", () => {
-     // Passing undefined explicitly where possible or relying on partial type
+  test("missing metadata and citation-intent fields are omitted, not defaulted to 0.5", () => {
      const meta = { doi: "123", title: "Test" } as Metadata;
-     const stats = {} as CitationStats;
+     const stats = unavailableCitationStats();
      const evidence: EvidenceSpan[] = [];
 
      const result = computeVACS(meta, stats, evidence);
 
-     // Defaults: C=0.5, R=0, T=0.5, I=0.5 (from stats default in code is 0.5)
-     // Wait, check code: const I = Math.max(0, Math.min(1, citationStats.supportRatio ?? 0.5));
-     // So I=0.5
-
-     // E=0
-     // Total = 0.25*0.5 + 0 + 0.20*0 + 0.15*0.5 + 0.10*0.5
-     //       = 0.125 + 0 + 0 + 0.075 + 0.05 = 0.25
-     // VACS = 25
-
-     expect(result.vacs).toBe(25);
-     expect(result.verdict).toBe("Questionable"); // < 40
+     // Only evidence ran (empty spans → 0). C, R, I, T are unknown and must not
+     // contribute a 0.5 default. Renormalized: vacs = 0, evidence = 0.
+     expect(result.breakdown.credibility).toBeNull();
+     expect(result.breakdown.reproducibility).toBeNull();
+     expect(result.breakdown.temporal).toBeNull();
+     expect(result.breakdown.citations).toBeNull();
+     expect(result.breakdown.evidence).toBe(0);
+     expect(result.vacs).toBe(0);
+     expect(result.verdict).toBe("Questionable");
+     expect(result.rationale.join(' ')).toContain('Citation context is not available');
   });
 
   test("verdict is Verified if criteria met", () => {
@@ -152,5 +159,153 @@ describe("computeVACS", () => {
      const result = computeVACS(meta, stats, evidence);
      expect(result.vacs).toBe(7);
      expect(result.verdict).toBe("Questionable");
+  });
+});
+
+describe("computeVACS additional cases from #106", () => {
+  const createEvidenceFromScores = (scores: number[]): EvidenceSpan[] =>
+    scores.map((score) => ({
+      source: "source",
+      passage: "passage",
+      score,
+    }));
+
+  test("Questionable paper with uniformly low scores has no valid evidence", () => {
+    const meta = createMetadata({
+      credibilityScore: 0.1,
+      reproducibilityScore: 0.1,
+      temporalScore: 0.1,
+    });
+    const stats = createCitationStats({ supportRatio: 0.1 });
+    const evidence = createEvidenceFromScores([0.1, 0.2]); // Avg = 0.15
+
+    const result = computeVACS(meta, stats, evidence);
+
+    expect(result.vacs).toBeLessThan(40);
+    expect(result.verdict).toBe("Questionable");
+    expect(result.breakdown.evidence).toBe(0);
+  });
+
+  test("Retracted paper is Questionable regardless of high scores", () => {
+    const meta = createMetadata({
+      credibilityScore: 0.9,
+      reproducibilityScore: 0.9,
+      temporalScore: 0.9,
+      isRetracted: true,
+    });
+    const stats = createCitationStats({ supportRatio: 0.9 });
+    const evidence = createEvidenceFromScores([0.9]);
+
+    const result = computeVACS(meta, stats, evidence);
+
+    expect(result.verdict).toBe("Questionable");
+    expect(result.rationale[0]).toContain("CRITICAL: This paper has been marked as retracted.");
+  });
+
+  test("Inconclusive when evidence confidence is below the threshold", () => {
+    const meta = createMetadata({
+      credibilityScore: 0.9,
+      reproducibilityScore: 0.9,
+      temporalScore: 0.9,
+    });
+    const stats = createCitationStats({ supportRatio: 0.9 });
+    const evidence = createEvidenceFromScores([0.7, 0.7]); // Avg = 0.7 < 0.75
+
+    const result = computeVACS(meta, stats, evidence);
+
+    expect(result.breakdown.evidence).toBe(0);
+    expect(result.verdict).not.toBe("Verified");
+    expect(result.verdict).toBe("Inconclusive");
+  });
+
+  test("Inconclusive when there is no evidence, even with high other scores", () => {
+    const meta = createMetadata({
+      credibilityScore: 0.9,
+      reproducibilityScore: 0.9,
+      temporalScore: 0.9,
+    });
+    const stats = createCitationStats({ supportRatio: 0.9 });
+    const evidence: EvidenceSpan[] = [];
+
+    const result = computeVACS(meta, stats, evidence);
+
+    expect(result.breakdown.evidence).toBe(0);
+    expect(result.verdict).toBe("Inconclusive");
+  });
+
+  test("Verified at the evidence confidence boundary (avg = 0.75)", () => {
+    const meta = createMetadata({
+      credibilityScore: 0.9,
+      reproducibilityScore: 0.8,
+      temporalScore: 0.9,
+    });
+    const stats = createCitationStats({ supportRatio: 0.8 });
+    const evidence = createEvidenceFromScores([0.75]);
+
+    const result = computeVACS(meta, stats, evidence);
+
+    expect(result.breakdown.evidence).toBe(0.75);
+    expect(result.verdict).toBe("Verified");
+  });
+
+  test("undefined supportRatio is treated as unknown, not 0.5", () => {
+    const meta: Metadata = {
+        title: "Default Paper",
+    } as Metadata;
+    const result = computeVACS(
+        meta,
+        { total: 0, supportCount: null, contradictCount: null, supportRatio: undefined as any, source: 'unavailable' },
+        []
+    );
+
+    expect(result.breakdown.credibility).toBeNull();
+    expect(result.breakdown.reproducibility).toBeNull();
+    expect(result.breakdown.temporal).toBeNull();
+    expect(result.breakdown.citations).toBeNull();
+    expect(result.breakdown.evidence).toBe(0);
+  });
+});
+
+describe("unknown citation counts do not raise or lower the verification result", () => {
+  test("missing counts produce the same result regardless of total, and match a score that omits the citations weight", () => {
+    const meta = createMetadata({ credibilityScore: 0.8, reproducibilityScore: 0.6, temporalScore: 0.9 });
+    const evidence = createEvidenceSpans(1, 0.8);
+
+    const unknownA = computeVACS(meta, unavailableCitationStats(null), evidence);
+    const unknownB = computeVACS(meta, unavailableCitationStats(999), evidence);
+
+    expect(unknownA.vacs).toBe(unknownB.vacs);
+    expect(unknownA.verdict).toBe(unknownB.verdict);
+    expect(unknownA.breakdown.citations).toBeNull();
+
+    // C=0.8, E=0.8, R=0.6, T=0.9; weights 0.25+0.30+0.20+0.10 = 0.85
+    // (0.25*0.8 + 0.30*0.8 + 0.20*0.6 + 0.10*0.9) / 0.85 = 0.65/0.85
+    const expected = Math.round(100 * (0.25 * 0.8 + 0.30 * 0.8 + 0.20 * 0.6 + 0.10 * 0.9) / 0.85);
+    expect(unknownA.vacs).toBe(expected);
+
+    // A default of 0.5 for I would have produced a different score (73). Missing counts must not do that.
+    const withFakeHalf = 0.25 * 0.8 + 0.30 * 0.8 + 0.20 * 0.6 + 0.15 * 0.5 + 0.10 * 0.9;
+    expect(unknownA.vacs).not.toBe(Math.round(100 * withFakeHalf));
+  });
+
+  test("a real support ratio still raises or lowers the result", () => {
+    const meta = createMetadata({ credibilityScore: 0.8, reproducibilityScore: 0.6, temporalScore: 0.9 });
+    const evidence = createEvidenceSpans(1, 0.8);
+    const unknown = computeVACS(meta, unavailableCitationStats(), evidence);
+    const high = computeVACS(meta, createCitationStats({ supportRatio: 1 }), evidence);
+    const low = computeVACS(meta, createCitationStats({ supportRatio: 0 }), evidence);
+    expect(high.vacs).not.toBe(unknown.vacs);
+    expect(low.vacs).not.toBe(unknown.vacs);
+    expect(high.vacs!).toBeGreaterThan(low.vacs!);
+  });
+
+  test("unavailable evidence (no entailment model) is omitted, not scored as 0", () => {
+    const meta = createMetadata({ credibilityScore: 0.8, reproducibilityScore: 0.6, temporalScore: 0.9 });
+    const checkedEmpty = computeVACS(meta, unavailableCitationStats(), [], 'entailment');
+    const unavailable = computeVACS(meta, unavailableCitationStats(), [], 'unavailable');
+    expect(checkedEmpty.breakdown.evidence).toBe(0);
+    expect(unavailable.breakdown.evidence).toBeNull();
+    expect(unavailable.vacs).not.toBe(checkedEmpty.vacs);
+    expect(unavailable.rationale.join(' ')).toContain('Evidence is not available');
   });
 });
