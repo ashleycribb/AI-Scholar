@@ -12,6 +12,7 @@ import {
   createHostAllowlist,
   hostsOfUrls,
   createSafeFetch,
+  createAllowlistedRequest,
   createHttpsTransport,
   SafeFetchError,
   type ResolveFn,
@@ -367,5 +368,33 @@ describe("default https transport (local TLS server, pinned address)", () => {
     if (!hasOpenssl) return;
     const sf = createSafeFetch({ resolve: async () => [{ address: "127.0.0.1", family: 4 }], transport: createHttpsTransport({ ca }, port) });
     expect(await codeOf(sf("https://api.allowed.test/", { allowedHosts: ALLOWED }))).toBe("blocked_address");
+  });
+});
+
+describe("allowlistedRequest", () => {
+  test("refuses a host that is not allowlisted and a name that resolves privately, before connecting", async () => {
+    const { transport, calls } = fakeTransport({});
+    const req = createAllowlistedRequest({
+      resolve: resolverFor({ "api.allowed.test": [{ address: "127.0.0.1", family: 4 }], "evil.test": PUBLIC }),
+      transport,
+    });
+    expect(await codeOf(req("https://evil.test/x", ALLOWED))).toBe("host_not_allowed");
+    expect(await codeOf(req("https://api.allowed.test/x", ALLOWED))).toBe("blocked_address");
+    expect(calls).toHaveLength(0);
+  });
+  test("sends the method and body to the pinned address and does not follow a redirect", async () => {
+    const { transport, calls } = fakeTransport({
+      "https://api.allowed.test/items": () => ({ status: 302, headers: { location: "https://evil.test/steal" }, body: "go" }),
+    });
+    const req = createAllowlistedRequest({ resolve: resolverFor({ "api.allowed.test": PUBLIC }), transport });
+    const res = await req("https://api.allowed.test/items", ALLOWED, { method: "POST", body: "{\"a\":1}", headers: { "X-Test": "1" } });
+    expect(res.status).toBe(302);
+    expect(res.ok).toBe(false);
+    expect(await res.text()).toBe("go");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("POST");
+    expect(calls[0].body).toBe("{\"a\":1}");
+    expect(calls[0].address.address).toBe("93.184.216.34");
+    expect(calls[0].headers["X-Test"]).toBe("1");
   });
 });

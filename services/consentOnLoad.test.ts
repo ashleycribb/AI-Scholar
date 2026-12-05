@@ -1,3 +1,5 @@
+import 'fake-indexeddb/auto';
+import { IDBFactory as FakeIDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
 import ts from 'typescript';
 import { readFileSync } from 'node:fs';
@@ -47,16 +49,19 @@ describe('App.tsx never opens a consent modal from an effect (static guard)', ()
   });
 });
 
+// A separate module instance so this file can keep the real credential functions after mock.module
+// replaces `./lrsCredentialsService` for every later importer in the test process.
+const actualCredentials = await import('./lrsCredentialsService.ts?consent-onload-actual');
+
 describe('no xAPI before consent; opt-in enables it', () => {
-  let consented = false;
   const enqueued: any[] = [];
 
+  // Only the outbox write is stubbed. Consent itself stays the real IndexedDB flag: a mock that
+  // returns a sticky boolean leaks into later files (bun mock.module is process-global) and makes
+  // `getResearchLoggingConsent()` look granted.
   mock.module('./lrsCredentialsService', () => ({
-    getExplorerDeviceId: async () => 'device-1',
-    getExplorerCredentials: async () => null,
+    ...actualCredentials,
     enqueueOutboxStatement: async (s: any) => { enqueued.push(s); },
-    addPastExplorerSearch: async () => {},
-    getResearchLoggingConsent: async () => consented,
   }));
   mock.module('./s3aOutboxService', () => ({
     flushOutbox: async () => {},
@@ -64,7 +69,11 @@ describe('no xAPI before consent; opt-in enables it', () => {
     getAppUrl: () => 'https://example.test',
   }));
 
-  beforeEach(() => { consented = false; enqueued.length = 0; });
+  beforeEach(async () => {
+    (globalThis as { indexedDB: IDBFactory }).indexedDB = new FakeIDBFactory() as unknown as IDBFactory;
+    enqueued.length = 0;
+    await actualCredentials.setResearchLoggingConsent(false);
+  });
 
   test('search, prompt and source-view emit nothing before consent', async () => {
     const t = await import('./explorerTrackingService');
@@ -77,7 +86,7 @@ describe('no xAPI before consent; opt-in enables it', () => {
     const t = await import('./explorerTrackingService');
     expect(await t.trackExplorerSearch('transformers', 3)).toBe('');
     expect(enqueued.length).toBe(0);
-    consented = true; // what setConsent(true, ...) persists when the user confirms in the modal
+    await actualCredentials.setResearchLoggingConsent(true);
     expect(await t.trackExplorerSearch('transformers', 3)).not.toBe('');
     expect(enqueued.length).toBe(1);
   });

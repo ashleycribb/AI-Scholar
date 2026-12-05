@@ -176,8 +176,8 @@ export function hostsOfUrls(urls: Iterable<string | undefined>): string[] {
 // URL validation
 // ---------------------------------------------------------------------------------------------
 
-export function validateUrl(raw: string, allowedHosts: ReadonlySet<string>): URL {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048) {
+export function validateUrl(raw: string, allowedHosts: ReadonlySet<string>, maxLength = 2048): URL {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > maxLength) {
     throw new SafeFetchError("invalid_url", "URL is missing or too long");
   }
   let url: URL;
@@ -216,6 +216,9 @@ export interface TransportRequest {
   headers: Record<string, string>;
   /** Fires when the overall deadline passes. */
   signal: AbortSignal;
+  /** Defaults to GET. Redirects are the caller's problem; this transport never follows them. */
+  method?: string;
+  body?: string | Uint8Array;
 }
 export interface TransportResponse {
   status: number;
@@ -231,13 +234,13 @@ const defaultResolve: ResolveFn = async (hostname) => {
 
 /** `port` and `tlsOptions` exist for tests (local TLS server, test CA); production uses the defaults. */
 export function createHttpsTransport(tlsOptions: https.RequestOptions = {}, port = 443): TransportFn {
-  return ({ url, address, headers, signal }) =>
+  return ({ url, address, headers, signal, method, body }) =>
     new Promise<TransportResponse>((resolve, reject) => {
       const req = https.request(
         {
           ...tlsOptions,
           protocol: "https:",
-          method: "GET",
+          method: method ?? "GET",
           hostname: url.hostname, // used for SNI and certificate verification
           port,
           path: url.pathname + url.search,
@@ -256,6 +259,7 @@ export function createHttpsTransport(tlsOptions: https.RequestOptions = {}, port
       else signal.addEventListener("abort", onAbort, { once: true });
       req.on("error", reject);
       req.on("close", () => signal.removeEventListener("abort", onAbort));
+      if (body) req.write(body);
       req.end();
     });
 }
@@ -394,3 +398,119 @@ export function createSafeFetch(deps: SafeFetchDeps = {}) {
 }
 
 export const safeFetch = createSafeFetch();
+
+// ---------------------------------------------------------------------------------------------
+// allowlistedRequest: same host/DNS rules as safeFetch, but any method and no redirect following.
+// Proxies (Zotero, the configured LRS, the paper registry) send caller headers such as API keys.
+// A redirect would carry those headers to whatever Location says, so 3xx is returned as-is.
+// ---------------------------------------------------------------------------------------------
+
+const ALLOWLISTED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+
+export interface AllowlistedRequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  /** Response body cap. Default 4 MiB (registry and Zotero pages are larger than safeFetch's GET cap). */
+  maxBytes?: number;
+}
+
+export interface AllowlistedResponse {
+  status: number;
+  ok: boolean;
+  headers: IncomingHttpHeaders;
+  body: Buffer;
+  text(): Promise<string>;
+  json(): Promise<unknown>;
+}
+
+export function createAllowlistedRequest(deps: SafeFetchDeps = {}) {
+  const resolve = deps.resolve ?? defaultResolve;
+  const transport = deps.transport ?? createHttpsTransport();
+  const blocked = deps.isBlockedAddress ?? isBlockedAddress;
+
+  return async function allowlistedRequest(
+    rawUrl: string,
+    allowedHosts: ReadonlySet<string>,
+    opts: AllowlistedRequestOptions = {}
+  ): Promise<AllowlistedResponse> {
+    const method = (opts.method ?? "GET").toUpperCase();
+    if (!ALLOWLISTED_METHODS.has(method)) throw new SafeFetchError("invalid_url", "Method is not allowed");
+    // xAPI queries can carry a JSON actor; the GET guard's 2048 cap is too small for that proxy.
+    const url = validateUrl(rawUrl, allowedHosts, 16384);
+    const timeoutMs = opts.timeoutMs ?? 7000;
+    const maxBytes = opts.maxBytes ?? 4 * 1024 * 1024;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const deadline = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(new SafeFetchError("timeout", "Request timed out")), { once: true });
+    });
+    deadline.catch(() => {});
+
+    const run = async (): Promise<AllowlistedResponse> => {
+      let addrs: ResolvedAddress[];
+      try {
+        addrs = await resolve(normalizeHost(url.hostname));
+      } catch {
+        throw new SafeFetchError("dns_error", "Host could not be resolved");
+      }
+      if (!addrs.length) throw new SafeFetchError("dns_error", "Host could not be resolved");
+      if (addrs.some((a) => blocked(a.address))) {
+        throw new SafeFetchError("blocked_address", "Host resolves to a non-public address");
+      }
+
+      let res: TransportResponse;
+      try {
+        res = await transport({
+          url,
+          address: addrs[0],
+          headers: { ...DEFAULT_HEADERS, ...opts.headers },
+          signal: controller.signal,
+          method,
+          body: method === "GET" || method === "HEAD" ? undefined : opts.body,
+        });
+      } catch (e) {
+        if (e instanceof SafeFetchError) throw e;
+        if (controller.signal.aborted) throw new SafeFetchError("timeout", "Request timed out");
+        throw new SafeFetchError("network_error", "Connection failed");
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      try {
+        for await (const chunk of res.body) {
+          const buf: Buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (total + buf.length > maxBytes) {
+            res.body.destroy();
+            throw new SafeFetchError("too_large", `Response exceeds ${maxBytes} bytes`);
+          }
+          chunks.push(buf);
+          total += buf.length;
+        }
+      } catch (e) {
+        if (e instanceof SafeFetchError) throw e;
+        if (controller.signal.aborted) throw new SafeFetchError("timeout", "Request timed out");
+        throw new SafeFetchError("network_error", "Connection failed while reading the response");
+      }
+      const body = Buffer.concat(chunks);
+      return {
+        status: res.status,
+        ok: res.status >= 200 && res.status < 300,
+        headers: res.headers,
+        body,
+        text: async () => body.toString("utf8"),
+        json: async () => JSON.parse(body.toString("utf8")),
+      };
+    };
+
+    try {
+      return await Promise.race([run(), deadline]);
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  };
+}
+
+export const allowlistedRequest = createAllowlistedRequest();

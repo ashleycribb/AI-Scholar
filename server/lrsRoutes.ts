@@ -17,6 +17,11 @@ import {
 import { clampLimit, readScopeFor, resolveDeleteTargets, scopedStateId, stateOwner } from "./lrsAccess";
 import { randomUUID } from "node:crypto";
 import type { Principal } from "./routePolicy";
+import { allowlistedRequest, createHostAllowlist, hostsOfUrls } from "./safeFetch";
+
+function s3aLrsHosts() {
+  return createHostAllowlist(hostsOfUrls([getS3ALrsUrl()]));
+}
 
 export const DEFAULT_S3A_LRS_URL = "https://34.74.163.88.sslip.io/xapi";
 
@@ -44,11 +49,11 @@ async function forwardStatementsToGcpLrs(statements: any[]): Promise<boolean> {
   const baseUrl = getS3ALrsUrl();
   if (!baseUrl) return false;
   try {
-    const resp = await fetch(`${baseUrl}/statements`, {
+    const resp = await allowlistedRequest(`${baseUrl}/statements`, s3aLrsHosts(), {
       method: "POST",
       headers: getS3ALrsHeaders(),
       body: JSON.stringify(statements),
-      signal: AbortSignal.timeout(4000),
+      timeoutMs: 4000,
     });
     return resp.ok;
   } catch {
@@ -244,10 +249,10 @@ export function registerLrsRoutes(app: Express): void {
   app.get("/api/xapi/about", async (_req, res) => {
     const baseUrl = getS3ALrsUrl();
     try {
-      const resp = await fetch(`${baseUrl}/about`, {
+      const resp = await allowlistedRequest(`${baseUrl}/about`, s3aLrsHosts(), {
         method: "GET",
         headers: getS3ALrsHeaders(),
-        signal: AbortSignal.timeout(4000),
+        timeoutMs: 4000,
       });
       if (resp.ok) {
         const about = await resp.json().catch(() => ({ version: ["1.0.3"] }));
@@ -290,11 +295,11 @@ export function registerLrsRoutes(app: Express): void {
     }
 
     try {
-      const resp = await fetch(targetUrl, {
+      const resp = await allowlistedRequest(targetUrl, s3aLrsHosts(), {
         method: req.method,
         headers: getS3ALrsHeaders(),
         body: req.method !== "GET" && req.method !== "HEAD" ? JSON.stringify(req.body ?? {}) : undefined,
-        signal: AbortSignal.timeout(6000),
+        timeoutMs: 6000,
       });
       res.setHeader("X-Experience-API-Version", "1.0.3");
       const text = await resp.text();
@@ -332,10 +337,10 @@ export function registerLrsRoutes(app: Express): void {
     const baseUrl = getS3ALrsUrl();
     let s3aOnline = false;
     try {
-      const probe = await fetch(`${baseUrl}/about`, {
+      const probe = await allowlistedRequest(`${baseUrl}/about`, s3aLrsHosts(), {
         method: "GET",
         headers: getS3ALrsHeaders(),
-        signal: AbortSignal.timeout(2500),
+        timeoutMs: 2500,
       });
       s3aOnline = probe.ok;
     } catch {
