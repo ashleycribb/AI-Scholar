@@ -6,6 +6,11 @@
 import type { Express, Request, Response } from "express";
 import fs from "fs";
 import { dataFile } from "./dataDir";
+import { allowlistedRequest, createHostAllowlist, hostsOfUrls } from "./safeFetch";
+
+function registryHosts(baseUrl: string) {
+  return createHostAllowlist(hostsOfUrls([baseUrl]));
+}
 
 export interface ServerRegistryEntry {
   canonical_id: string;
@@ -155,9 +160,10 @@ export function registerPaperRegistryRoutes(app: Express): void {
 
     if (baseUrl) {
       try {
-        const resp = await fetch(
+        const resp = await allowlistedRequest(
           `${baseUrl}/api/v1/registry/search?q=${encodeURIComponent(q)}&limit=${limit}`,
-          { headers: authHeaders(token), signal: AbortSignal.timeout(4000) }
+          registryHosts(baseUrl),
+          { headers: authHeaders(token), timeoutMs: 4000 }
         );
         if (resp.ok) {
           const data = (await resp.json()) as { hits?: ServerRegistryEntry[] };
@@ -188,11 +194,11 @@ export function registerPaperRegistryRoutes(app: Express): void {
 
     if (baseUrl) {
       try {
-        const resp = await fetch(`${baseUrl}/api/v1/registry/lookup`, {
+        const resp = await allowlistedRequest(`${baseUrl}/api/v1/registry/lookup`, registryHosts(baseUrl), {
           method: "POST",
           headers: authHeaders(token),
           body: JSON.stringify({ papers: items }),
-          signal: AbortSignal.timeout(4000),
+          timeoutMs: 4000,
         });
         if (resp.ok) {
           const data = (await resp.json()) as { matches?: Record<string, ServerRegistryEntry> };
@@ -245,11 +251,11 @@ export function registerPaperRegistryRoutes(app: Express): void {
     let remoteSynced = false;
     if (baseUrl) {
       try {
-        const resp = await fetch(`${baseUrl}/api/v1/registry/upsert`, {
+        const resp = await allowlistedRequest(`${baseUrl}/api/v1/registry/upsert`, registryHosts(baseUrl), {
           method: "POST",
           headers: authHeaders(token),
           body: JSON.stringify(sanitized),
-          signal: AbortSignal.timeout(5000),
+          timeoutMs: 5000,
         });
         remoteSynced = resp.ok;
       } catch {
@@ -267,9 +273,9 @@ export function registerPaperRegistryRoutes(app: Express): void {
     if (baseUrl) {
       try {
         const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
-        const resp = await fetch(`${baseUrl}/api/v1/registry/alerts${qs}`, {
+        const resp = await allowlistedRequest(`${baseUrl}/api/v1/registry/alerts${qs}`, registryHosts(baseUrl), {
           headers: authHeaders(token),
-          signal: AbortSignal.timeout(4000),
+          timeoutMs: 4000,
         });
         if (resp.ok) {
           const data = (await resp.json()) as { alerts?: any[] };

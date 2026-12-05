@@ -4,6 +4,9 @@
  * api.zotero.org without ever storing them on disk or in the shared Registry.
  */
 import type { Express, Request, Response } from "express";
+import { allowlistedRequest, createHostAllowlist } from "./safeFetch";
+
+const ZOTERO_HOSTS = createHostAllowlist(["api.zotero.org"]);
 
 interface ZoteroHeaderCreds {
   userId: string;
@@ -34,14 +37,15 @@ export function registerZoteroBridgeRoutes(app: Express): void {
     if (!creds) return;
 
     try {
-      const upstream = await fetch(
+      const upstream = await allowlistedRequest(
         `https://api.zotero.org/${creds.libraryType}/${creds.userId}/collections?limit=100`,
+        ZOTERO_HOSTS,
         {
           headers: {
             "Zotero-API-Version": "3",
             "Zotero-API-Key": creds.apiKey,
           },
-          signal: AbortSignal.timeout(10000),
+          timeoutMs: 10000,
         },
       );
       if (!upstream.ok) {
@@ -81,12 +85,12 @@ export function registerZoteroBridgeRoutes(app: Express): void {
         : `https://api.zotero.org/${creds.libraryType}/${creds.userId}/collections/${collectionKey}/items/top?limit=100`;
 
     try {
-      const upstream = await fetch(endpoint, {
+      const upstream = await allowlistedRequest(endpoint, ZOTERO_HOSTS, {
         headers: {
           "Zotero-API-Version": "3",
           "Zotero-API-Key": creds.apiKey,
         },
-        signal: AbortSignal.timeout(12000),
+        timeoutMs: 12000,
       });
       if (!upstream.ok) {
         const text = await upstream.text().catch(() => "");
@@ -164,8 +168,9 @@ export function registerZoteroBridgeRoutes(app: Express): void {
     });
 
     try {
-      const upstream = await fetch(
+      const upstream = await allowlistedRequest(
         `https://api.zotero.org/${creds.libraryType}/${creds.userId}/items`,
+        ZOTERO_HOSTS,
         {
           method: "POST",
           headers: {
@@ -174,7 +179,7 @@ export function registerZoteroBridgeRoutes(app: Express): void {
             "Content-Type": "application/json",
           },
           body: JSON.stringify(zoteroItems),
-          signal: AbortSignal.timeout(12000),
+          timeoutMs: 12000,
         },
       );
       if (!upstream.ok) {
