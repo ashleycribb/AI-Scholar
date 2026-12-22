@@ -13,7 +13,7 @@
 import type { ResearchPaper, ScoreExplanation, SemanticSpan } from '../types';
 import { scorePapersLexical } from '../utils/bm25';
 import { cosineSimilarity } from '../utils/math';
-import { buildPaperScoreExplanation } from './rerankService';
+import { buildHonestScoreExplanation } from './scoreExplanationFallback';
 import { generateHypotheticalAnswer } from './geminiService';
 import { derivedRecord, putDerived, type DerivedRecord } from './derivedCache';
 
@@ -61,7 +61,7 @@ export function keywordMatch(papers: ResearchPaper[], query: string): number[] {
 }
 
 const explain = (paper: ResearchPaper, query: string, method: string, keywordPct: number, meaningPct?: number): ScoreExplanation => {
-  const base = buildPaperScoreExplanation(paper, query, method);
+  const base = buildHonestScoreExplanation(paper, query, method);
   const inputs = meaningPct === undefined
     ? [
         { label: 'Keyword match', value: `${keywordPct}%`, weight: '100% (meaning match loading)' },

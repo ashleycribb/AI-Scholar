@@ -45,7 +45,7 @@ const shown: ResearchPaper = {
   aliases: [{ scheme: 'doi', value: '10.7717/peerj.4375' }, { scheme: 'openalex', value: 'W2741809807' }],
   title: 'The state of OA: a large-scale analysis', authors: 'Heather Piwowar, Jason Priem', year: 2018, citations: 900,
   abstract: 'Open access.', journal: 'PeerJ',
-  semanticScore: 87, keywordMatch: 60, rawSemanticSimilarity: 92, rawKeywordScore: 4, rawRecencyScore: 0.4, scoreSource: 'semantic',
+  semanticScore: 87, keywordMatch: 60, rawSemanticSimilarity: 92, scoreSource: 'semantic',
   scoreModel: 'BAAI/bge-small-en-v1.5:q8', scoreExplanation: { method: 'x', summary: 'y', inputs: [] } as never,
   semanticHighlights: [{ text: 'Open access.', score: 80 }] as never,
   laymanSummary: 'A plain summary.', laymanSummaryModel: 'gemini-3-flash-preview', isLaymanLoading: false,
