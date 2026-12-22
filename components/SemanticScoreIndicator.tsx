@@ -3,7 +3,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { recordPaperDecision } from '../services/researcherDecisions';
 import type { ResearchPaper, ScoreExplanation } from '../types';
 import { SparklesIcon } from './icons/SparklesIcon';
-import { buildPaperScoreExplanation } from '../services/rerankService';
+import { buildHonestScoreExplanation } from '../services/scoreExplanationFallback';
+import { FormulaPercentageSection } from './FormulaPercentageSection';
+import type { Judgment } from '../services/litmusTypes';
 import { isRecordingActive, subscribeS3AState, emitStatement } from '../services/s3aWasmService';
 import { HelpCircle, Check, X, RotateCcw, Clock } from 'lucide-react';
 
@@ -13,6 +15,7 @@ interface SemanticScoreIndicatorProps {
     searchQuery?: string;
     onScoreDecision?: (paper: ResearchPaper, decision: 'keep' | 'drop') => void;
     onRetryScoring?: () => void;
+    litmusJudgment?: Judgment | null;
 }
 
 export const SemanticScoreIndicator: React.FC<SemanticScoreIndicatorProps> = ({
@@ -20,7 +23,8 @@ export const SemanticScoreIndicator: React.FC<SemanticScoreIndicatorProps> = ({
     paper,
     searchQuery = '',
     onScoreDecision,
-    onRetryScoring
+    onRetryScoring,
+    litmusJudgment
 }) => {
     const [showPopover, setShowPopover] = useState(false);
     const [tracingActive, setTracingActive] = useState(false);
@@ -119,7 +123,7 @@ export const SemanticScoreIndicator: React.FC<SemanticScoreIndicatorProps> = ({
     const explanation: ScoreExplanation = paper
         ? (paper.scoreExplanation && paper.scoreExplanation.inputs
             ? paper.scoreExplanation
-            : buildPaperScoreExplanation(paper, searchQuery, paper.scoreExplanation?.method || 'Embedding similarity + keyword boost'))
+            : buildHonestScoreExplanation(paper, searchQuery, paper.scoreExplanation?.method || 'Embedding similarity + keyword boost'))
         : {
             method: 'Match to your search term',
             matchedTerms: searchQuery
@@ -322,6 +326,8 @@ export const SemanticScoreIndicator: React.FC<SemanticScoreIndicatorProps> = ({
                             </div>
                         </div>
                     )}
+
+                    <FormulaPercentageSection j={litmusJudgment ?? null} />
 
                     <div className="space-y-1.5">
                         <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">

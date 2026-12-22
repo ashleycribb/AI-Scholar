@@ -155,8 +155,6 @@ export interface ResearchPaper {
   scoreModel?: string; // embedding model the server reported for a meaning match (absent for keyword-only scores)
   keywordMatch?: number; // 0-100 BM25+ keyword match to the search term
   rawSemanticSimilarity?: number; // 0-100 calibrated embedding (meaning) match to the search term
-  rawKeywordScore?: number; // 0-9 keyword/phrase/proximity/title points
-  rawRecencyScore?: number; // 0-1 recency points
   semanticHighlights?: SemanticSpan[]; // Top matching passages
   scoreExplanation?: ScoreExplanation;
   researcherScoreDecision?: 'keep' | 'drop';
